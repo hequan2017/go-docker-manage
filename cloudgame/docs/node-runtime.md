@@ -69,12 +69,12 @@ node-agent 是唯一写者，操作加进程内锁 + 文件锁。
 
 ```powershell
 Invoke-Command -VMName $vm -Credential $cred -ScriptBlock {
-  & 'C:\cg\reset-session.ps1' -SessionId $using:sessionId
+  & 'C:\cg\reset-session.ps1' -SessionId $using:sessionId -Confirm
 }
 ```
 
 guest 脚本做：
-1. 停游戏/平台/浏览器进程（按进程名白名单），等待 2s，强杀残留。
+1. 停游戏/平台/浏览器进程（按进程名白名单），等待 2s，强杀残留；脚本需要 `-Confirm`（自动化调用方必须显式传入）。
 2. 停 `cg-agent`，清理其日志/临时文件。
 3. 清 `%TEMP%`、`%LOCALAPPDATA%\Temp`、回收站、下载目录（可配）。
 4. 重置分辨率/刷新率到默认，关闭 HDR。
