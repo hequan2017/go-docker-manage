@@ -76,3 +76,46 @@ func TestDockerConflictMapsToFailedPrecondition(t *testing.T) {
 		t.Fatalf("code = %v, want FailedPrecondition (err=%v)", got, err)
 	}
 }
+func TestNodeStatsAggregatesRunningContainers(t *testing.T) {
+	addr := dockertest.NewServer(t, map[string]http.HandlerFunc{
+		"GET /info": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"NCPU":4,"MemTotal":8589934592,"ServerVersion":"27.5.1","Containers":1,"ContainersRunning":1}`))
+		},
+		"GET /containers/json": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"Id":"c1","Names":["/gpu-1"],"Image":"pytorch:test","State":"running","Status":"Up","Created":1700000000}]`))
+		},
+		"GET /containers/c1/stats": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"read":"2026-01-01T00:00:00Z","preread":"2025-12-31T23:59:59Z",
+				"pids_stats":{"current":5},
+				"cpu_stats":{"cpu_usage":{"total_usage":2000000000},"system_cpu_usage":8000000000,"online_cpus":4},
+				"precpu_stats":{"cpu_usage":{"total_usage":1000000000},"system_cpu_usage":4000000000},
+				"memory_stats":{"usage":104857600,"limit":8589934592},
+				"networks":{"eth0":{"rx_bytes":10485760,"tx_bytes":2097152}}
+			}`))
+		},
+	})
+	l := newLogic(nodetest.At(addr))
+	reply, err := l.NodeStats(&pb.NodeStatsReq{NodeId: 1})
+	if err != nil {
+		t.Fatalf("NodeStats: %v", err)
+	}
+	if reply.ContainersTotal != 1 || reply.ContainersRunning != 1 {
+		t.Fatalf("containers = %d/%d", reply.ContainersRunning, reply.ContainersTotal)
+	}
+	if reply.CpuCores != 4 || reply.CpuPercent < 24 || reply.CpuPercent > 26 {
+		t.Fatalf("cpu = %.2f%% / %d cores", reply.CpuPercent, reply.CpuCores)
+	}
+	if reply.MemUsedMb != 100 || reply.MemTotalMb != 8192 {
+		t.Fatalf("memory = %.1f/%.1f MB", reply.MemUsedMb, reply.MemTotalMb)
+	}
+	if reply.NetRxMb != 10 || reply.NetTxMb != 2 || reply.Pids != 5 {
+		t.Fatalf("net/pids = rx %.1f tx %.1f pids %d", reply.NetRxMb, reply.NetTxMb, reply.Pids)
+	}
+	if reply.DockerVersion != "27.5.1" {
+		t.Fatalf("version = %q", reply.DockerVersion)
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
@@ -214,6 +216,94 @@ func (l *ContainerLogic) ContainerLogs(in *pb.ContainerLogsReq) (*pb.ContainerLo
 		return nil, status.Errorf(codes.Internal, "读取日志失败: %v", err)
 	}
 	return &pb.ContainerLogsReply{Logs: buf.String()}, nil
+}
+
+// NodeStats 聚合节点上全部运行容器的实时资源占用,供管理后台监控中心使用。
+// CPU 百分比按宿主机核数归一化,避免多容器直接相加超过 100%。
+func (l *ContainerLogic) NodeStats(in *pb.NodeStatsReq) (*pb.NodeStatsReply, error) {
+	_, cli, err := l.docker(in.NodeId)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(l.ctx, 8*time.Second)
+	defer cancel()
+
+	info, err := cli.Info(ctx)
+	if err != nil {
+		return nil, dockerx.ToStatus(err)
+	}
+	list, err := cli.ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, dockerx.ToStatus(err)
+	}
+
+	reply := &pb.NodeStatsReply{
+		ContainersTotal: int32(len(list)),
+		CpuCores:        int32(info.NCPU),
+		MemTotalMb:      float64(info.MemTotal) / (1024 * 1024),
+		DockerVersion:   info.ServerVersion,
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	var cpuSum, memUsed, netRx, netTx float64
+	var pids int64
+	sem := make(chan struct{}, 8)
+	for _, c := range list {
+		if c.State != "running" {
+			continue
+		}
+		reply.ContainersRunning++
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
+			defer scancel()
+			resp, err := cli.ContainerStats(sctx, id, false)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			var v container.StatsResponse
+			if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
+				return
+			}
+			cpuDelta := float64(v.CPUStats.CPUUsage.TotalUsage) - float64(v.PreCPUStats.CPUUsage.TotalUsage)
+			sysDelta := float64(v.CPUStats.SystemUsage) - float64(v.PreCPUStats.SystemUsage)
+			var pct float64
+			if sysDelta > 0 && cpuDelta >= 0 {
+				online := v.CPUStats.OnlineCPUs
+				if online == 0 {
+					online = 1
+				}
+				pct = cpuDelta / sysDelta * float64(online) * 100
+			}
+			mu.Lock()
+			cpuSum += pct
+			memUsed += float64(v.MemoryStats.Usage) / (1024 * 1024)
+			if eth0, ok := v.Networks["eth0"]; ok {
+				netRx += float64(eth0.RxBytes) / (1024 * 1024)
+				netTx += float64(eth0.TxBytes) / (1024 * 1024)
+			}
+			pids += int64(v.PidsStats.Current)
+			mu.Unlock()
+		}(c.ID)
+	}
+	wg.Wait()
+
+	if info.NCPU > 0 {
+		reply.CpuPercent = cpuSum / float64(info.NCPU)
+	}
+	if reply.CpuPercent > 100 {
+		reply.CpuPercent = 100
+	}
+	reply.MemUsedMb = memUsed
+	reply.NetRxMb = netRx
+	reply.NetTxMb = netTx
+	reply.Pids = pids
+	return reply, nil
 }
 
 func (l *ContainerLogic) ContainerStats(in *pb.ContainerStatsReq) (*pb.ContainerStatsReply, error) {

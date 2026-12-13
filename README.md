@@ -20,6 +20,7 @@
 | GPU 实例 | 创建即启动容器（NVIDIA DeviceRequests + nvidia runtime）、启动/停止/释放、日志、CPU/内存/网络监控 |
 | 计费钱包 | 预扣 1 小时、按秒累计、释放时向上取整按小时多退少补；充值、流水、管理员调账 |
 | 管理后台 | 用户管理、节点与 GPU 资源、套餐 CRUD/上下架、订单筛选与强制释放、容器/镜像运维、收入指标 |
+| 监控中心 | 节点 CPU/内存/网络/PID 实时采样、GPU 配额分配率、容器与实例状态、自动刷新与告警 |
 | 基础设施 | go-zero gRPC、Nacos 注册/配置、SQLite 私有库、Docker Compose、Nginx 前端 |
 
 ## 架构
@@ -170,7 +171,7 @@ cd web && npm install && npm run dev   # http://127.0.0.1:5173
 
 - `/login`：登录 / 注册
 - 用户端：`/market` GPU 市场、`/instances` 我的实例、`/wallet` 钱包与流水
-- 管理端：`/admin/dashboard` 总览、`/admin/users` 用户、`/admin/nodes` 节点、`/admin/plans` GPU 套餐、`/admin/orders` 订单、`/admin/containers` 容器、`/admin/images` 镜像
+- 管理端：`/admin/dashboard` 总览、`/admin/monitor` 监控中心、`/admin/users` 用户、`/admin/nodes` 节点、`/admin/plans` GPU 套餐、`/admin/orders` 订单、`/admin/containers` 容器、`/admin/images` 镜像
 
 ## API
 
@@ -182,7 +183,7 @@ cd web && npm install && npm run dev   # http://127.0.0.1:5173
 | 市场 | `GET /api/plans`、`GET /api/plans/:planId` |
 | 钱包 | `GET /api/wallet`、`POST /api/wallet/recharge`、`GET /api/wallet/transactions` |
 | 实例 | `POST/GET /api/orders`、`POST /api/orders/:id/start`、`POST /api/orders/:id/stop`、`DELETE /api/orders/:id`、`logs`、`stats` |
-| 后台 | `/api/admin/dashboard`、`/api/admin/users`、`/api/admin/plans`、`/api/admin/orders`、`/api/admin/nodes` |
+| 后台 | `/api/admin/dashboard`、`/api/admin/monitor`、`/api/admin/users`、`/api/admin/plans`、`/api/admin/orders`、`/api/admin/nodes` |
 
 ## 计费模型
 

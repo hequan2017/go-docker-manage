@@ -977,6 +977,166 @@ func (x *ContainerStatsReply) GetPids() int64 {
 	return 0
 }
 
+type NodeStatsReq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        int64                  `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NodeStatsReq) Reset() {
+	*x = NodeStatsReq{}
+	mi := &file_container_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeStatsReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeStatsReq) ProtoMessage() {}
+
+func (x *NodeStatsReq) ProtoReflect() protoreflect.Message {
+	mi := &file_container_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeStatsReq.ProtoReflect.Descriptor instead.
+func (*NodeStatsReq) Descriptor() ([]byte, []int) {
+	return file_container_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *NodeStatsReq) GetNodeId() int64 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+type NodeStatsReply struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	ContainersTotal   int32                  `protobuf:"varint,1,opt,name=containers_total,json=containersTotal,proto3" json:"containers_total,omitempty"`
+	ContainersRunning int32                  `protobuf:"varint,2,opt,name=containers_running,json=containersRunning,proto3" json:"containers_running,omitempty"`
+	CpuPercent        float64                `protobuf:"fixed64,3,opt,name=cpu_percent,json=cpuPercent,proto3" json:"cpu_percent,omitempty"` // 宿主机视角,0-100
+	CpuCores          int32                  `protobuf:"varint,4,opt,name=cpu_cores,json=cpuCores,proto3" json:"cpu_cores,omitempty"`
+	MemUsedMb         float64                `protobuf:"fixed64,5,opt,name=mem_used_mb,json=memUsedMb,proto3" json:"mem_used_mb,omitempty"`
+	MemTotalMb        float64                `protobuf:"fixed64,6,opt,name=mem_total_mb,json=memTotalMb,proto3" json:"mem_total_mb,omitempty"`
+	NetRxMb           float64                `protobuf:"fixed64,7,opt,name=net_rx_mb,json=netRxMb,proto3" json:"net_rx_mb,omitempty"`
+	NetTxMb           float64                `protobuf:"fixed64,8,opt,name=net_tx_mb,json=netTxMb,proto3" json:"net_tx_mb,omitempty"`
+	Pids              int64                  `protobuf:"varint,9,opt,name=pids,proto3" json:"pids,omitempty"`
+	DockerVersion     string                 `protobuf:"bytes,10,opt,name=docker_version,json=dockerVersion,proto3" json:"docker_version,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *NodeStatsReply) Reset() {
+	*x = NodeStatsReply{}
+	mi := &file_container_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeStatsReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeStatsReply) ProtoMessage() {}
+
+func (x *NodeStatsReply) ProtoReflect() protoreflect.Message {
+	mi := &file_container_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeStatsReply.ProtoReflect.Descriptor instead.
+func (*NodeStatsReply) Descriptor() ([]byte, []int) {
+	return file_container_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *NodeStatsReply) GetContainersTotal() int32 {
+	if x != nil {
+		return x.ContainersTotal
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetContainersRunning() int32 {
+	if x != nil {
+		return x.ContainersRunning
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetCpuPercent() float64 {
+	if x != nil {
+		return x.CpuPercent
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetCpuCores() int32 {
+	if x != nil {
+		return x.CpuCores
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetMemUsedMb() float64 {
+	if x != nil {
+		return x.MemUsedMb
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetMemTotalMb() float64 {
+	if x != nil {
+		return x.MemTotalMb
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetNetRxMb() float64 {
+	if x != nil {
+		return x.NetRxMb
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetNetTxMb() float64 {
+	if x != nil {
+		return x.NetTxMb
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetPids() int64 {
+	if x != nil {
+		return x.Pids
+	}
+	return 0
+}
+
+func (x *NodeStatsReply) GetDockerVersion() string {
+	if x != nil {
+		return x.DockerVersion
+	}
+	return ""
+}
+
 var File_container_proto protoreflect.FileDescriptor
 
 const file_container_proto_rawDesc = "" +
@@ -1060,14 +1220,31 @@ const file_container_proto_rawDesc = "" +
 	"memLimitMb\x12\x1a\n" +
 	"\tnet_rx_mb\x18\x04 \x01(\x01R\anetRxMb\x12\x1a\n" +
 	"\tnet_tx_mb\x18\x05 \x01(\x01R\anetTxMb\x12\x12\n" +
-	"\x04pids\x18\x06 \x01(\x03R\x04pids2\xf1\x03\n" +
+	"\x04pids\x18\x06 \x01(\x03R\x04pids\"'\n" +
+	"\fNodeStatsReq\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\x03R\x06nodeId\"\xdd\x02\n" +
+	"\x0eNodeStatsReply\x12)\n" +
+	"\x10containers_total\x18\x01 \x01(\x05R\x0fcontainersTotal\x12-\n" +
+	"\x12containers_running\x18\x02 \x01(\x05R\x11containersRunning\x12\x1f\n" +
+	"\vcpu_percent\x18\x03 \x01(\x01R\n" +
+	"cpuPercent\x12\x1b\n" +
+	"\tcpu_cores\x18\x04 \x01(\x05R\bcpuCores\x12\x1e\n" +
+	"\vmem_used_mb\x18\x05 \x01(\x01R\tmemUsedMb\x12 \n" +
+	"\fmem_total_mb\x18\x06 \x01(\x01R\n" +
+	"memTotalMb\x12\x1a\n" +
+	"\tnet_rx_mb\x18\a \x01(\x01R\anetRxMb\x12\x1a\n" +
+	"\tnet_tx_mb\x18\b \x01(\x01R\anetTxMb\x12\x12\n" +
+	"\x04pids\x18\t \x01(\x03R\x04pids\x12%\n" +
+	"\x0edocker_version\x18\n" +
+	" \x01(\tR\rdockerVersion2\xb2\x04\n" +
 	"\tContainer\x12N\n" +
 	"\x0eListContainers\x12\x1c.container.ListContainersReq\x1a\x1e.container.ListContainersReply\x12Q\n" +
 	"\x0fContainerAction\x12\x1d.container.ContainerActionReq\x1a\x1f.container.ContainerActionReply\x12Q\n" +
 	"\x0fRemoveContainer\x12\x1d.container.RemoveContainerReq\x1a\x1f.container.RemoveContainerReply\x12Q\n" +
 	"\x0fCreateContainer\x12\x1d.container.CreateContainerReq\x1a\x1f.container.CreateContainerReply\x12K\n" +
 	"\rContainerLogs\x12\x1b.container.ContainerLogsReq\x1a\x1d.container.ContainerLogsReply\x12N\n" +
-	"\x0eContainerStats\x12\x1c.container.ContainerStatsReq\x1a\x1e.container.ContainerStatsReplyB@Z>github.com/hequan2017/go-docker-manage/app/container/rpc/pb;pbb\x06proto3"
+	"\x0eContainerStats\x12\x1c.container.ContainerStatsReq\x1a\x1e.container.ContainerStatsReply\x12?\n" +
+	"\tNodeStats\x12\x17.container.NodeStatsReq\x1a\x19.container.NodeStatsReplyB@Z>github.com/hequan2017/go-docker-manage/app/container/rpc/pb;pbb\x06proto3"
 
 var (
 	file_container_proto_rawDescOnce sync.Once
@@ -1081,7 +1258,7 @@ func file_container_proto_rawDescGZIP() []byte {
 	return file_container_proto_rawDescData
 }
 
-var file_container_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_container_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_container_proto_goTypes = []any{
 	(*PortInfo)(nil),             // 0: container.PortInfo
 	(*ContainerSummary)(nil),     // 1: container.ContainerSummary
@@ -1098,27 +1275,31 @@ var file_container_proto_goTypes = []any{
 	(*ContainerLogsReply)(nil),   // 12: container.ContainerLogsReply
 	(*ContainerStatsReq)(nil),    // 13: container.ContainerStatsReq
 	(*ContainerStatsReply)(nil),  // 14: container.ContainerStatsReply
-	nil,                          // 15: container.CreateContainerReq.LabelsEntry
+	(*NodeStatsReq)(nil),         // 15: container.NodeStatsReq
+	(*NodeStatsReply)(nil),       // 16: container.NodeStatsReply
+	nil,                          // 17: container.CreateContainerReq.LabelsEntry
 }
 var file_container_proto_depIdxs = []int32{
 	0,  // 0: container.ContainerSummary.ports:type_name -> container.PortInfo
 	1,  // 1: container.ListContainersReply.containers:type_name -> container.ContainerSummary
 	8,  // 2: container.CreateContainerReq.ports:type_name -> container.PortBinding
-	15, // 3: container.CreateContainerReq.labels:type_name -> container.CreateContainerReq.LabelsEntry
+	17, // 3: container.CreateContainerReq.labels:type_name -> container.CreateContainerReq.LabelsEntry
 	2,  // 4: container.Container.ListContainers:input_type -> container.ListContainersReq
 	4,  // 5: container.Container.ContainerAction:input_type -> container.ContainerActionReq
 	6,  // 6: container.Container.RemoveContainer:input_type -> container.RemoveContainerReq
 	9,  // 7: container.Container.CreateContainer:input_type -> container.CreateContainerReq
 	11, // 8: container.Container.ContainerLogs:input_type -> container.ContainerLogsReq
 	13, // 9: container.Container.ContainerStats:input_type -> container.ContainerStatsReq
-	3,  // 10: container.Container.ListContainers:output_type -> container.ListContainersReply
-	5,  // 11: container.Container.ContainerAction:output_type -> container.ContainerActionReply
-	7,  // 12: container.Container.RemoveContainer:output_type -> container.RemoveContainerReply
-	10, // 13: container.Container.CreateContainer:output_type -> container.CreateContainerReply
-	12, // 14: container.Container.ContainerLogs:output_type -> container.ContainerLogsReply
-	14, // 15: container.Container.ContainerStats:output_type -> container.ContainerStatsReply
-	10, // [10:16] is the sub-list for method output_type
-	4,  // [4:10] is the sub-list for method input_type
+	15, // 10: container.Container.NodeStats:input_type -> container.NodeStatsReq
+	3,  // 11: container.Container.ListContainers:output_type -> container.ListContainersReply
+	5,  // 12: container.Container.ContainerAction:output_type -> container.ContainerActionReply
+	7,  // 13: container.Container.RemoveContainer:output_type -> container.RemoveContainerReply
+	10, // 14: container.Container.CreateContainer:output_type -> container.CreateContainerReply
+	12, // 15: container.Container.ContainerLogs:output_type -> container.ContainerLogsReply
+	14, // 16: container.Container.ContainerStats:output_type -> container.ContainerStatsReply
+	16, // 17: container.Container.NodeStats:output_type -> container.NodeStatsReply
+	11, // [11:18] is the sub-list for method output_type
+	4,  // [4:11] is the sub-list for method input_type
 	4,  // [4:4] is the sub-list for extension type_name
 	4,  // [4:4] is the sub-list for extension extendee
 	0,  // [0:4] is the sub-list for field type_name
@@ -1135,7 +1316,7 @@ func file_container_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_container_proto_rawDesc), len(file_container_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   16,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

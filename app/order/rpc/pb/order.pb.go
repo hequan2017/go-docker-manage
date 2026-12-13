@@ -2493,6 +2493,186 @@ func (x *OrderStatsReply) GetTodayRevenueCents() int64 {
 	return 0
 }
 
+type NodeUsage struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	NodeId             int64                  `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	RunningOrders      int64                  `protobuf:"varint,2,opt,name=running_orders,json=runningOrders,proto3" json:"running_orders,omitempty"`
+	StoppedOrders      int64                  `protobuf:"varint,3,opt,name=stopped_orders,json=stoppedOrders,proto3" json:"stopped_orders,omitempty"`
+	ProvisioningOrders int64                  `protobuf:"varint,4,opt,name=provisioning_orders,json=provisioningOrders,proto3" json:"provisioning_orders,omitempty"`
+	GpuAllocated       int64                  `protobuf:"varint,5,opt,name=gpu_allocated,json=gpuAllocated,proto3" json:"gpu_allocated,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *NodeUsage) Reset() {
+	*x = NodeUsage{}
+	mi := &file_order_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NodeUsage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NodeUsage) ProtoMessage() {}
+
+func (x *NodeUsage) ProtoReflect() protoreflect.Message {
+	mi := &file_order_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NodeUsage.ProtoReflect.Descriptor instead.
+func (*NodeUsage) Descriptor() ([]byte, []int) {
+	return file_order_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *NodeUsage) GetNodeId() int64 {
+	if x != nil {
+		return x.NodeId
+	}
+	return 0
+}
+
+func (x *NodeUsage) GetRunningOrders() int64 {
+	if x != nil {
+		return x.RunningOrders
+	}
+	return 0
+}
+
+func (x *NodeUsage) GetStoppedOrders() int64 {
+	if x != nil {
+		return x.StoppedOrders
+	}
+	return 0
+}
+
+func (x *NodeUsage) GetProvisioningOrders() int64 {
+	if x != nil {
+		return x.ProvisioningOrders
+	}
+	return 0
+}
+
+func (x *NodeUsage) GetGpuAllocated() int64 {
+	if x != nil {
+		return x.GpuAllocated
+	}
+	return 0
+}
+
+type OrderMonitorReq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OrderMonitorReq) Reset() {
+	*x = OrderMonitorReq{}
+	mi := &file_order_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OrderMonitorReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OrderMonitorReq) ProtoMessage() {}
+
+func (x *OrderMonitorReq) ProtoReflect() protoreflect.Message {
+	mi := &file_order_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OrderMonitorReq.ProtoReflect.Descriptor instead.
+func (*OrderMonitorReq) Descriptor() ([]byte, []int) {
+	return file_order_proto_rawDescGZIP(), []int{41}
+}
+
+type OrderMonitorReply struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	RunningOrders      int64                  `protobuf:"varint,1,opt,name=running_orders,json=runningOrders,proto3" json:"running_orders,omitempty"`
+	StoppedOrders      int64                  `protobuf:"varint,2,opt,name=stopped_orders,json=stoppedOrders,proto3" json:"stopped_orders,omitempty"`
+	ProvisioningOrders int64                  `protobuf:"varint,3,opt,name=provisioning_orders,json=provisioningOrders,proto3" json:"provisioning_orders,omitempty"`
+	NodeUsage          []*NodeUsage           `protobuf:"bytes,4,rep,name=node_usage,json=nodeUsage,proto3" json:"node_usage,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *OrderMonitorReply) Reset() {
+	*x = OrderMonitorReply{}
+	mi := &file_order_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OrderMonitorReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OrderMonitorReply) ProtoMessage() {}
+
+func (x *OrderMonitorReply) ProtoReflect() protoreflect.Message {
+	mi := &file_order_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OrderMonitorReply.ProtoReflect.Descriptor instead.
+func (*OrderMonitorReply) Descriptor() ([]byte, []int) {
+	return file_order_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *OrderMonitorReply) GetRunningOrders() int64 {
+	if x != nil {
+		return x.RunningOrders
+	}
+	return 0
+}
+
+func (x *OrderMonitorReply) GetStoppedOrders() int64 {
+	if x != nil {
+		return x.StoppedOrders
+	}
+	return 0
+}
+
+func (x *OrderMonitorReply) GetProvisioningOrders() int64 {
+	if x != nil {
+		return x.ProvisioningOrders
+	}
+	return 0
+}
+
+func (x *OrderMonitorReply) GetNodeUsage() []*NodeUsage {
+	if x != nil {
+		return x.NodeUsage
+	}
+	return nil
+}
+
 var File_order_proto protoreflect.FileDescriptor
 
 const file_order_proto_rawDesc = "" +
@@ -2681,7 +2861,20 @@ const file_order_proto_rawDesc = "" +
 	"orderTotal\x12%\n" +
 	"\x0erunning_orders\x18\x03 \x01(\x03R\rrunningOrders\x12.\n" +
 	"\x13total_revenue_cents\x18\x04 \x01(\x03R\x11totalRevenueCents\x12.\n" +
-	"\x13today_revenue_cents\x18\x05 \x01(\x03R\x11todayRevenueCents2\xce\b\n" +
+	"\x13today_revenue_cents\x18\x05 \x01(\x03R\x11todayRevenueCents\"\xc8\x01\n" +
+	"\tNodeUsage\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\x03R\x06nodeId\x12%\n" +
+	"\x0erunning_orders\x18\x02 \x01(\x03R\rrunningOrders\x12%\n" +
+	"\x0estopped_orders\x18\x03 \x01(\x03R\rstoppedOrders\x12/\n" +
+	"\x13provisioning_orders\x18\x04 \x01(\x03R\x12provisioningOrders\x12#\n" +
+	"\rgpu_allocated\x18\x05 \x01(\x03R\fgpuAllocated\"\x11\n" +
+	"\x0fOrderMonitorReq\"\xc3\x01\n" +
+	"\x11OrderMonitorReply\x12%\n" +
+	"\x0erunning_orders\x18\x01 \x01(\x03R\rrunningOrders\x12%\n" +
+	"\x0estopped_orders\x18\x02 \x01(\x03R\rstoppedOrders\x12/\n" +
+	"\x13provisioning_orders\x18\x03 \x01(\x03R\x12provisioningOrders\x12/\n" +
+	"\n" +
+	"node_usage\x18\x04 \x03(\v2\x10.order.NodeUsageR\tnodeUsage2\x90\t\n" +
 	"\x05Order\x127\n" +
 	"\tListPlans\x12\x13.order.ListPlansReq\x1a\x15.order.ListPlansReply\x121\n" +
 	"\aGetPlan\x12\x11.order.GetPlanReq\x1a\x13.order.GetPlanReply\x12:\n" +
@@ -2706,7 +2899,8 @@ const file_order_proto_rawDesc = "" +
 	"\n" +
 	"ListOrders\x12\x14.order.ListOrdersReq\x1a\x16.order.ListOrdersReply\x12:\n" +
 	"\n" +
-	"OrderStats\x12\x14.order.OrderStatsReq\x1a\x16.order.OrderStatsReplyB<Z:github.com/hequan2017/go-docker-manage/app/order/rpc/pb;pbb\x06proto3"
+	"OrderStats\x12\x14.order.OrderStatsReq\x1a\x16.order.OrderStatsReply\x12@\n" +
+	"\fOrderMonitor\x12\x16.order.OrderMonitorReq\x1a\x18.order.OrderMonitorReplyB<Z:github.com/hequan2017/go-docker-manage/app/order/rpc/pb;pbb\x06proto3"
 
 var (
 	file_order_proto_rawDescOnce sync.Once
@@ -2720,7 +2914,7 @@ func file_order_proto_rawDescGZIP() []byte {
 	return file_order_proto_rawDescData
 }
 
-var file_order_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
+var file_order_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
 var file_order_proto_goTypes = []any{
 	(*GpuPlan)(nil),               // 0: order.GpuPlan
 	(*ListPlansReq)(nil),          // 1: order.ListPlansReq
@@ -2762,6 +2956,9 @@ var file_order_proto_goTypes = []any{
 	(*ListOrdersReply)(nil),       // 37: order.ListOrdersReply
 	(*OrderStatsReq)(nil),         // 38: order.OrderStatsReq
 	(*OrderStatsReply)(nil),       // 39: order.OrderStatsReply
+	(*NodeUsage)(nil),             // 40: order.NodeUsage
+	(*OrderMonitorReq)(nil),       // 41: order.OrderMonitorReq
+	(*OrderMonitorReply)(nil),     // 42: order.OrderMonitorReply
 }
 var file_order_proto_depIdxs = []int32{
 	0,  // 0: order.ListPlansReply.plans:type_name -> order.GpuPlan
@@ -2777,47 +2974,50 @@ var file_order_proto_depIdxs = []int32{
 	21, // 10: order.DeleteOrderReply.order:type_name -> order.OrderInfo
 	21, // 11: order.GetOrderReply.order:type_name -> order.OrderInfo
 	21, // 12: order.ListOrdersReply.orders:type_name -> order.OrderInfo
-	1,  // 13: order.Order.ListPlans:input_type -> order.ListPlansReq
-	3,  // 14: order.Order.GetPlan:input_type -> order.GetPlanReq
-	5,  // 15: order.Order.CreatePlan:input_type -> order.CreatePlanReq
-	7,  // 16: order.Order.UpdatePlan:input_type -> order.UpdatePlanReq
-	9,  // 17: order.Order.DeletePlan:input_type -> order.DeletePlanReq
-	12, // 18: order.Order.GetWallet:input_type -> order.GetWalletReq
-	14, // 19: order.Order.Recharge:input_type -> order.RechargeReq
-	16, // 20: order.Order.AdjustWallet:input_type -> order.AdjustWalletReq
-	19, // 21: order.Order.ListTransactions:input_type -> order.ListTransactionsReq
-	22, // 22: order.Order.CreateOrder:input_type -> order.CreateOrderReq
-	24, // 23: order.Order.MarkOrderRunning:input_type -> order.MarkOrderRunningReq
-	26, // 24: order.Order.FailOrder:input_type -> order.FailOrderReq
-	28, // 25: order.Order.StartOrder:input_type -> order.StartOrderReq
-	30, // 26: order.Order.StopOrder:input_type -> order.StopOrderReq
-	32, // 27: order.Order.DeleteOrder:input_type -> order.DeleteOrderReq
-	34, // 28: order.Order.GetOrder:input_type -> order.GetOrderReq
-	36, // 29: order.Order.ListOrders:input_type -> order.ListOrdersReq
-	38, // 30: order.Order.OrderStats:input_type -> order.OrderStatsReq
-	2,  // 31: order.Order.ListPlans:output_type -> order.ListPlansReply
-	4,  // 32: order.Order.GetPlan:output_type -> order.GetPlanReply
-	6,  // 33: order.Order.CreatePlan:output_type -> order.CreatePlanReply
-	8,  // 34: order.Order.UpdatePlan:output_type -> order.UpdatePlanReply
-	10, // 35: order.Order.DeletePlan:output_type -> order.DeletePlanReply
-	13, // 36: order.Order.GetWallet:output_type -> order.GetWalletReply
-	15, // 37: order.Order.Recharge:output_type -> order.RechargeReply
-	17, // 38: order.Order.AdjustWallet:output_type -> order.AdjustWalletReply
-	20, // 39: order.Order.ListTransactions:output_type -> order.ListTransactionsReply
-	23, // 40: order.Order.CreateOrder:output_type -> order.CreateOrderReply
-	25, // 41: order.Order.MarkOrderRunning:output_type -> order.MarkOrderRunningReply
-	27, // 42: order.Order.FailOrder:output_type -> order.FailOrderReply
-	29, // 43: order.Order.StartOrder:output_type -> order.StartOrderReply
-	31, // 44: order.Order.StopOrder:output_type -> order.StopOrderReply
-	33, // 45: order.Order.DeleteOrder:output_type -> order.DeleteOrderReply
-	35, // 46: order.Order.GetOrder:output_type -> order.GetOrderReply
-	37, // 47: order.Order.ListOrders:output_type -> order.ListOrdersReply
-	39, // 48: order.Order.OrderStats:output_type -> order.OrderStatsReply
-	31, // [31:49] is the sub-list for method output_type
-	13, // [13:31] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	40, // 13: order.OrderMonitorReply.node_usage:type_name -> order.NodeUsage
+	1,  // 14: order.Order.ListPlans:input_type -> order.ListPlansReq
+	3,  // 15: order.Order.GetPlan:input_type -> order.GetPlanReq
+	5,  // 16: order.Order.CreatePlan:input_type -> order.CreatePlanReq
+	7,  // 17: order.Order.UpdatePlan:input_type -> order.UpdatePlanReq
+	9,  // 18: order.Order.DeletePlan:input_type -> order.DeletePlanReq
+	12, // 19: order.Order.GetWallet:input_type -> order.GetWalletReq
+	14, // 20: order.Order.Recharge:input_type -> order.RechargeReq
+	16, // 21: order.Order.AdjustWallet:input_type -> order.AdjustWalletReq
+	19, // 22: order.Order.ListTransactions:input_type -> order.ListTransactionsReq
+	22, // 23: order.Order.CreateOrder:input_type -> order.CreateOrderReq
+	24, // 24: order.Order.MarkOrderRunning:input_type -> order.MarkOrderRunningReq
+	26, // 25: order.Order.FailOrder:input_type -> order.FailOrderReq
+	28, // 26: order.Order.StartOrder:input_type -> order.StartOrderReq
+	30, // 27: order.Order.StopOrder:input_type -> order.StopOrderReq
+	32, // 28: order.Order.DeleteOrder:input_type -> order.DeleteOrderReq
+	34, // 29: order.Order.GetOrder:input_type -> order.GetOrderReq
+	36, // 30: order.Order.ListOrders:input_type -> order.ListOrdersReq
+	38, // 31: order.Order.OrderStats:input_type -> order.OrderStatsReq
+	41, // 32: order.Order.OrderMonitor:input_type -> order.OrderMonitorReq
+	2,  // 33: order.Order.ListPlans:output_type -> order.ListPlansReply
+	4,  // 34: order.Order.GetPlan:output_type -> order.GetPlanReply
+	6,  // 35: order.Order.CreatePlan:output_type -> order.CreatePlanReply
+	8,  // 36: order.Order.UpdatePlan:output_type -> order.UpdatePlanReply
+	10, // 37: order.Order.DeletePlan:output_type -> order.DeletePlanReply
+	13, // 38: order.Order.GetWallet:output_type -> order.GetWalletReply
+	15, // 39: order.Order.Recharge:output_type -> order.RechargeReply
+	17, // 40: order.Order.AdjustWallet:output_type -> order.AdjustWalletReply
+	20, // 41: order.Order.ListTransactions:output_type -> order.ListTransactionsReply
+	23, // 42: order.Order.CreateOrder:output_type -> order.CreateOrderReply
+	25, // 43: order.Order.MarkOrderRunning:output_type -> order.MarkOrderRunningReply
+	27, // 44: order.Order.FailOrder:output_type -> order.FailOrderReply
+	29, // 45: order.Order.StartOrder:output_type -> order.StartOrderReply
+	31, // 46: order.Order.StopOrder:output_type -> order.StopOrderReply
+	33, // 47: order.Order.DeleteOrder:output_type -> order.DeleteOrderReply
+	35, // 48: order.Order.GetOrder:output_type -> order.GetOrderReply
+	37, // 49: order.Order.ListOrders:output_type -> order.ListOrdersReply
+	39, // 50: order.Order.OrderStats:output_type -> order.OrderStatsReply
+	42, // 51: order.Order.OrderMonitor:output_type -> order.OrderMonitorReply
+	33, // [33:52] is the sub-list for method output_type
+	14, // [14:33] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_order_proto_init() }
@@ -2831,7 +3031,7 @@ func file_order_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_order_proto_rawDesc), len(file_order_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   40,
+			NumMessages:   43,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

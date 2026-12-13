@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import AppIcon from '../components/AppIcon.vue'
@@ -46,6 +46,7 @@ const userMenus = [
 
 const adminMenus = [
   { path: '/admin/dashboard', title: '总览', icon: 'dashboard' },
+  { path: '/admin/monitor', title: '监控中心', icon: 'chart' },
   { path: '/admin/users', title: '用户管理', icon: 'users' },
   { path: '/admin/nodes', title: '节点管理', icon: 'nodes' },
   { path: '/admin/plans', title: 'GPU 套餐', icon: 'plans' },

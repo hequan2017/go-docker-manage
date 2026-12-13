@@ -37,6 +37,7 @@ const (
 	Order_GetOrder_FullMethodName         = "/order.Order/GetOrder"
 	Order_ListOrders_FullMethodName       = "/order.Order/ListOrders"
 	Order_OrderStats_FullMethodName       = "/order.Order/OrderStats"
+	Order_OrderMonitor_FullMethodName     = "/order.Order/OrderMonitor"
 )
 
 // OrderClient is the client API for Order service.
@@ -61,6 +62,7 @@ type OrderClient interface {
 	GetOrder(ctx context.Context, in *GetOrderReq, opts ...grpc.CallOption) (*GetOrderReply, error)
 	ListOrders(ctx context.Context, in *ListOrdersReq, opts ...grpc.CallOption) (*ListOrdersReply, error)
 	OrderStats(ctx context.Context, in *OrderStatsReq, opts ...grpc.CallOption) (*OrderStatsReply, error)
+	OrderMonitor(ctx context.Context, in *OrderMonitorReq, opts ...grpc.CallOption) (*OrderMonitorReply, error)
 }
 
 type orderClient struct {
@@ -251,6 +253,16 @@ func (c *orderClient) OrderStats(ctx context.Context, in *OrderStatsReq, opts ..
 	return out, nil
 }
 
+func (c *orderClient) OrderMonitor(ctx context.Context, in *OrderMonitorReq, opts ...grpc.CallOption) (*OrderMonitorReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OrderMonitorReply)
+	err := c.cc.Invoke(ctx, Order_OrderMonitor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // OrderServer is the server API for Order service.
 // All implementations must embed UnimplementedOrderServer
 // for forward compatibility.
@@ -273,6 +285,7 @@ type OrderServer interface {
 	GetOrder(context.Context, *GetOrderReq) (*GetOrderReply, error)
 	ListOrders(context.Context, *ListOrdersReq) (*ListOrdersReply, error)
 	OrderStats(context.Context, *OrderStatsReq) (*OrderStatsReply, error)
+	OrderMonitor(context.Context, *OrderMonitorReq) (*OrderMonitorReply, error)
 	mustEmbedUnimplementedOrderServer()
 }
 
@@ -336,6 +349,9 @@ func (UnimplementedOrderServer) ListOrders(context.Context, *ListOrdersReq) (*Li
 }
 func (UnimplementedOrderServer) OrderStats(context.Context, *OrderStatsReq) (*OrderStatsReply, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OrderStats not implemented")
+}
+func (UnimplementedOrderServer) OrderMonitor(context.Context, *OrderMonitorReq) (*OrderMonitorReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method OrderMonitor not implemented")
 }
 func (UnimplementedOrderServer) mustEmbedUnimplementedOrderServer() {}
 func (UnimplementedOrderServer) testEmbeddedByValue()               {}
@@ -682,6 +698,24 @@ func _Order_OrderStats_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Order_OrderMonitor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OrderMonitorReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(OrderServer).OrderMonitor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Order_OrderMonitor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(OrderServer).OrderMonitor(ctx, req.(*OrderMonitorReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Order_ServiceDesc is the grpc.ServiceDesc for Order service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -760,6 +794,10 @@ var Order_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "OrderStats",
 			Handler:    _Order_OrderStats_Handler,
+		},
+		{
+			MethodName: "OrderMonitor",
+			Handler:    _Order_OrderMonitor_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

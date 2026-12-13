@@ -43,6 +43,12 @@ const routes = [
         meta: { title: '总览', section: '管理后台', admin: true },
       },
       {
+        path: 'admin/monitor',
+        name: 'admin-monitor',
+        component: () => import('./views/admin/Monitor.vue'),
+        meta: { title: '监控中心', section: '管理后台', admin: true },
+      },
+      {
         path: 'admin/users',
         name: 'admin-users',
         component: () => import('./views/admin/Users.vue'),

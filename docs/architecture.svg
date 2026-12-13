@@ -45,7 +45,7 @@
   <rect x="610" y="126" width="270" height="120" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
   <text x="632" y="158" class="box-title">gateway :8888</text>
   <text x="632" y="180" class="box-sub">go-zero REST · JWT · RBAC</text>
-  <text x="632" y="200" class="box-sub">下单编排 / 聚合查询</text>
+  <text x="632" y="200" class="box-sub">下单编排 / 监控聚合</text>
   <text x="632" y="220" class="small">普通用户与管理员路由隔离</text>
 
   <line x1="240" y1="186" x2="296" y2="186" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>

@@ -175,3 +175,35 @@ func TestPlanCannotDeleteWithActiveOrder(t *testing.T) {
 		t.Fatalf("want conflict, got %v", err)
 	}
 }
+func TestOrderMonitorAggregatesNodesAndStatuses(t *testing.T) {
+	svcCtx := newTestCtx(t)
+	ctx := context.Background()
+	plan := seedPlan(t, svcCtx, 3)
+	if _, err := NewWalletLogic(ctx, svcCtx).Recharge(&pb.RechargeReq{UserId: 9, AmountCents: 10000}); err != nil {
+		t.Fatalf("recharge: %v", err)
+	}
+	o1, err := NewOrderLogic(ctx, svcCtx).CreateOrder(&pb.CreateOrderReq{UserId: 9, PlanId: plan.Id, Name: "one"})
+	if err != nil {
+		t.Fatalf("create o1: %v", err)
+	}
+	o2, err := NewOrderLogic(ctx, svcCtx).CreateOrder(&pb.CreateOrderReq{UserId: 9, PlanId: plan.Id, Name: "two"})
+	if err != nil {
+		t.Fatalf("create o2: %v", err)
+	}
+	if _, err := NewOrderLogic(ctx, svcCtx).MarkOrderRunning(&pb.MarkOrderRunningReq{OrderId: o1.Order.Id, ContainerId: "c1"}); err != nil {
+		t.Fatalf("running o1: %v", err)
+	}
+	if _, err := NewOrderLogic(ctx, svcCtx).StopOrder(&pb.StopOrderReq{OrderId: o2.Order.Id, UserId: 9}); err == nil {
+		t.Fatal("stopping a provisioning order should fail")
+	}
+	mon, err := NewStatsLogic(ctx, svcCtx).OrderMonitor(&pb.OrderMonitorReq{})
+	if err != nil {
+		t.Fatalf("monitor: %v", err)
+	}
+	if mon.RunningOrders != 1 || mon.ProvisioningOrders != 1 {
+		t.Fatalf("counts = running %d provisioning %d", mon.RunningOrders, mon.ProvisioningOrders)
+	}
+	if len(mon.NodeUsage) != 1 || mon.NodeUsage[0].GpuAllocated != 2 || mon.NodeUsage[0].NodeId != 1 {
+		t.Fatalf("node usage = %+v", mon.NodeUsage)
+	}
+}

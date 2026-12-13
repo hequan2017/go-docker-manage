@@ -418,6 +418,63 @@ type DashboardResp struct {
 	Nodes             []NodeBrief `json:"nodes"`
 }
 
+// ---------- 管理后台:监控中心 ----------
+
+type ClusterMonitor struct {
+	NodeTotal             int     `json:"nodeTotal"`
+	NodeHealthy           int     `json:"nodeHealthy"`
+	ContainerTotal        int     `json:"containerTotal"`
+	ContainerRunning      int     `json:"containerRunning"`
+	ImageTotal            int     `json:"imageTotal"`
+	CpuPercent            float64 `json:"cpuPercent"`
+	CpuCores              int     `json:"cpuCores"`
+	MemUsedMb             float64 `json:"memUsedMb"`
+	MemTotalMb            float64 `json:"memTotalMb"`
+	GpuTotal              int     `json:"gpuTotal"`
+	GpuAllocated          int     `json:"gpuAllocated"`
+	GpuUtilizationPercent float64 `json:"gpuUtilizationPercent"`
+	OrderRunning          int64   `json:"orderRunning"`
+	OrderStopped          int64   `json:"orderStopped"`
+	OrderProvisioning     int64   `json:"orderProvisioning"`
+	PlanTotal             int     `json:"planTotal"`
+}
+
+type NodeMonitor struct {
+	Id                    int64   `json:"id"`
+	Name                  string  `json:"name"`
+	Status                string  `json:"status"`
+	GpuModel              string  `json:"gpuModel"`
+	GpuCount              int     `json:"gpuCount"`
+	GpuAllocated          int     `json:"gpuAllocated"`
+	GpuUtilizationPercent float64 `json:"gpuUtilizationPercent"`
+	CpuPercent            float64 `json:"cpuPercent"`
+	CpuCores              int     `json:"cpuCores"`
+	MemUsedMb             float64 `json:"memUsedMb"`
+	MemTotalMb            float64 `json:"memTotalMb"`
+	NetRxMb               float64 `json:"netRxMb"`
+	NetTxMb               float64 `json:"netTxMb"`
+	Pids                  int64   `json:"pids"`
+	ContainersTotal       int     `json:"containersTotal"`
+	ContainersRunning     int     `json:"containersRunning"`
+	Images                int     `json:"images"`
+	DockerVersion         string  `json:"dockerVersion"`
+	Error                 string  `json:"error,omitempty"`
+}
+
+type MonitorAlert struct {
+	Level   string `json:"level"` // critical / warning / info
+	Title   string `json:"title"`
+	Message string `json:"message"`
+	Target  string `json:"target,omitempty"`
+}
+
+type MonitorResp struct {
+	GeneratedAt string         `json:"generatedAt"`
+	Cluster     ClusterMonitor `json:"cluster"`
+	Nodes       []NodeMonitor  `json:"nodes"`
+	Alerts      []MonitorAlert `json:"alerts"`
+}
+
 // HumanSize 字节数转可读文本
 func HumanSize(n int64) string {
 	const unit = 1024

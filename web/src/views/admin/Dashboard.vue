@@ -205,6 +205,10 @@ onMounted(load)
           <div class="surface panel quick-panel">
             <div class="panel-title">快捷操作</div>
             <div class="quick-links">
+              <button type="button" @click="router.push('/admin/monitor')">
+                <span class="quick-icon"><AppIcon name="chart" :size="17" /></span>
+                <span><b>实时监控中心</b><em>CPU / 内存 / GPU 配额</em></span>
+              </button>
               <button type="button" @click="router.push('/admin/nodes')">
                 <span class="quick-icon"><AppIcon name="nodes" :size="17" /></span>
                 <span><b>新增 GPU 节点</b><em>接入 Docker API</em></span>

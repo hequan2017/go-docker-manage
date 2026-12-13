@@ -25,6 +25,7 @@ const (
 	Container_CreateContainer_FullMethodName = "/container.Container/CreateContainer"
 	Container_ContainerLogs_FullMethodName   = "/container.Container/ContainerLogs"
 	Container_ContainerStats_FullMethodName  = "/container.Container/ContainerStats"
+	Container_NodeStats_FullMethodName       = "/container.Container/NodeStats"
 )
 
 // ContainerClient is the client API for Container service.
@@ -37,6 +38,7 @@ type ContainerClient interface {
 	CreateContainer(ctx context.Context, in *CreateContainerReq, opts ...grpc.CallOption) (*CreateContainerReply, error)
 	ContainerLogs(ctx context.Context, in *ContainerLogsReq, opts ...grpc.CallOption) (*ContainerLogsReply, error)
 	ContainerStats(ctx context.Context, in *ContainerStatsReq, opts ...grpc.CallOption) (*ContainerStatsReply, error)
+	NodeStats(ctx context.Context, in *NodeStatsReq, opts ...grpc.CallOption) (*NodeStatsReply, error)
 }
 
 type containerClient struct {
@@ -107,6 +109,16 @@ func (c *containerClient) ContainerStats(ctx context.Context, in *ContainerStats
 	return out, nil
 }
 
+func (c *containerClient) NodeStats(ctx context.Context, in *NodeStatsReq, opts ...grpc.CallOption) (*NodeStatsReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NodeStatsReply)
+	err := c.cc.Invoke(ctx, Container_NodeStats_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ContainerServer is the server API for Container service.
 // All implementations must embed UnimplementedContainerServer
 // for forward compatibility.
@@ -117,6 +129,7 @@ type ContainerServer interface {
 	CreateContainer(context.Context, *CreateContainerReq) (*CreateContainerReply, error)
 	ContainerLogs(context.Context, *ContainerLogsReq) (*ContainerLogsReply, error)
 	ContainerStats(context.Context, *ContainerStatsReq) (*ContainerStatsReply, error)
+	NodeStats(context.Context, *NodeStatsReq) (*NodeStatsReply, error)
 	mustEmbedUnimplementedContainerServer()
 }
 
@@ -144,6 +157,9 @@ func (UnimplementedContainerServer) ContainerLogs(context.Context, *ContainerLog
 }
 func (UnimplementedContainerServer) ContainerStats(context.Context, *ContainerStatsReq) (*ContainerStatsReply, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ContainerStats not implemented")
+}
+func (UnimplementedContainerServer) NodeStats(context.Context, *NodeStatsReq) (*NodeStatsReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method NodeStats not implemented")
 }
 func (UnimplementedContainerServer) mustEmbedUnimplementedContainerServer() {}
 func (UnimplementedContainerServer) testEmbeddedByValue()                   {}
@@ -274,6 +290,24 @@ func _Container_ContainerStats_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Container_NodeStats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NodeStatsReq)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ContainerServer).NodeStats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Container_NodeStats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ContainerServer).NodeStats(ctx, req.(*NodeStatsReq))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Container_ServiceDesc is the grpc.ServiceDesc for Container service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -304,6 +338,10 @@ var Container_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ContainerStats",
 			Handler:    _Container_ContainerStats_Handler,
+		},
+		{
+			MethodName: "NodeStats",
+			Handler:    _Container_NodeStats_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

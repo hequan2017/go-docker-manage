@@ -102,9 +102,10 @@ container-rpc / image-rpc -> node-rpc GetNode -> Docker SDK -> mock-dockerd 或�
 
 - 路由手写在 `app/gateway/internal/handler/handlers.go`（用户/公开）和 `handlers_admin.go`（后台），不是 `.api` 生成。
 - 用户接口：`/api/user/*`、`/api/plans*`、`/api/wallet*`、`/api/orders*`。
-- 管理接口：`/api/admin/{dashboard,users,plans,orders,nodes,containers,images}`。旧的 `/api/nodes` 用户路由已移除，避免普通用户直接操作 Docker。
+- 管理接口：`/api/admin/{dashboard,monitor,users,plans,orders,nodes,containers,images}`。旧的 `/api/nodes` 用户路由已移除，避免普通用户直接操作 Docker。
 - 响应统一 `{code,msg,data}`；`errorx.CodeForbidden` → 403，gRPC `PermissionDenied` → 403。
 - `DashboardLogic` 并发聚合节点容器/镜像，并调用 user-rpc/order-rpc 获取用户数、订单、收入；单节点失败只标该节点 error。
+- `MonitorLogic` + container-rpc `NodeStats`：一次聚合节点 Docker Info、全部运行容器 stats（CPU 按宿主核数归一化）、镜像数；order-rpc `OrderMonitor` 按节点提供 GPU 分配；gateway 生成告警。前端 `/admin/monitor` 每 15 秒自动刷新。
 
 ### Persistence
 
@@ -116,7 +117,7 @@ container-rpc / image-rpc -> node-rpc GetNode -> Docker SDK -> mock-dockerd 或�
 ### Frontend (`web/`)
 
 - Vue3 `<script setup>` + Element Plus + Pinia + vue-router；无额外 UI 依赖。
-- 角色菜单：普通用户 `/market`、`/instances`、`/wallet`；管理员 `/admin/*`。路由守卫禁止普通用户进入后台。
+- 角色菜单：普通用户 `/market`、`/instances`、`/wallet`；管理员 `/admin/*`（含 `/admin/monitor` 监控中心）。路由守卫禁止普通用户进入后台。
 - 金额展示用 `cents/100`，保留两位。登录响应 `user.role` 决定默认页。
 - API 封装在 `web/src/api/index.js`，接口契约 docs/API.md。
 
@@ -129,7 +130,8 @@ container-rpc / image-rpc -> node-rpc GetNode -> Docker SDK -> mock-dockerd 或�
 
 ### Tests
 
-- order-rpc：真实 SQLite 临时库，覆盖预扣、停止/启动、跨小时结算、退款、库存回滚、最后管理员保护。
+- order-rpc：真实 SQLite 临时库，覆盖预扣、停止/启动、跨小时结算、退款、库存回滚、最后管理员保护、OrderMonitor 聚合。
+- gateway monitor 测试：fake 节点/容器 stats/镜像/订单，校验 GPU 分配率、CPU 加权与告警生成。
 - gateway dashboard 测试使用 fake gRPC clients，必须提供 UserRpc/OrderRpc，否则 nil panic。
 - mock-dockerd 的 `server_test.go` 用真实 Docker SDK 打 httptest；新增 Docker 字段时补兼容性测试。
 - user/node 测试用临时 SQLite，并在 `t.Cleanup` 关闭 `DB.DB()`（Windows 文件锁）。

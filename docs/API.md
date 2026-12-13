@@ -159,6 +159,40 @@
 }
 ```
 
+### GET /api/admin/monitor
+
+实时监控快照（管理端）。聚合各节点 Docker `/info`、运行容器 stats、镜像数量、GPU 配额与订单状态。
+
+```json
+{
+  "generatedAt": "2026-12-13 11:15:45",
+  "cluster": {
+    "nodeTotal": 1, "nodeHealthy": 1,
+    "containerTotal": 7, "containerRunning": 4, "imageTotal": 8,
+    "cpuPercent": 1.98, "cpuCores": 4,
+    "memUsedMb": 655.25, "memTotalMb": 8192,
+    "gpuTotal": 8, "gpuAllocated": 2, "gpuUtilizationPercent": 25,
+    "orderRunning": 1, "orderStopped": 0, "orderProvisioning": 0,
+    "planTotal": 2
+  },
+  "nodes": [{
+    "id": 1, "name": "mock-node-1", "status": "healthy",
+    "gpuModel": "RTX 4090", "gpuCount": 8,
+    "gpuAllocated": 2, "gpuUtilizationPercent": 25,
+    "cpuPercent": 1.98, "cpuCores": 4,
+    "memUsedMb": 655.25, "memTotalMb": 8192,
+    "netRxMb": 65.5, "netTxMb": 26.2, "pids": 53,
+    "containersTotal": 7, "containersRunning": 4, "images": 8,
+    "dockerVersion": "27.3.1", "error": ""
+  }],
+  "alerts": [
+    { "level": "info", "title": "运行状态良好", "message": "所有节点健康,资源余量充足", "target": "" }
+  ]
+}
+```
+
+`level`：`critical` / `warning` / `info`。告警由节点健康、GPU 超卖/售罄、监控查询失败、套餐库存与创建中实例推导，不依赖第三方监控系统。
+
 ### 用户管理
 - `GET /api/admin/users?page=1&pageSize=20&keyword=` → `{ "total": 12, "items": [User] }`
 - `POST /api/admin/users`：`{ username, password, nickname, role }`，返回 User

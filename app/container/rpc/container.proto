@@ -100,6 +100,23 @@ message ContainerStatsReply {
   int64 pids = 6;
 }
 
+message NodeStatsReq {
+  int64 node_id = 1;
+}
+
+message NodeStatsReply {
+  int32 containers_total = 1;
+  int32 containers_running = 2;
+  double cpu_percent = 3;   // 宿主机视角,0-100
+  int32 cpu_cores = 4;
+  double mem_used_mb = 5;
+  double mem_total_mb = 6;
+  double net_rx_mb = 7;
+  double net_tx_mb = 8;
+  int64 pids = 9;
+  string docker_version = 10;
+}
+
 service Container {
   rpc ListContainers(ListContainersReq) returns (ListContainersReply);
   rpc ContainerAction(ContainerActionReq) returns (ContainerActionReply);
@@ -107,4 +124,5 @@ service Container {
   rpc CreateContainer(CreateContainerReq) returns (CreateContainerReply);
   rpc ContainerLogs(ContainerLogsReq) returns (ContainerLogsReply);
   rpc ContainerStats(ContainerStatsReq) returns (ContainerStatsReply);
+  rpc NodeStats(NodeStatsReq) returns (NodeStatsReply);
 }

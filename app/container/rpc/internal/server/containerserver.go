@@ -37,6 +37,10 @@ func (s *ContainerServer) ContainerLogs(ctx context.Context, in *pb.ContainerLog
 	return logic.NewContainerLogic(ctx, s.svcCtx).ContainerLogs(in)
 }
 
+func (s *ContainerServer) NodeStats(ctx context.Context, in *pb.NodeStatsReq) (*pb.NodeStatsReply, error) {
+	return logic.NewContainerLogic(ctx, s.svcCtx).NodeStats(in)
+}
+
 func (s *ContainerServer) ContainerStats(ctx context.Context, in *pb.ContainerStatsReq) (*pb.ContainerStatsReply, error) {
 	return logic.NewContainerLogic(ctx, s.svcCtx).ContainerStats(in)
 }

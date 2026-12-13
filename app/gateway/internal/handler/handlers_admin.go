@@ -13,6 +13,7 @@ import (
 func adminRoutes(svcCtx *svc.ServiceContext) []rest.Route {
 	return []rest.Route{
 		{Method: http.MethodGet, Path: "/api/admin/dashboard", Handler: adminDashboardHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/admin/monitor", Handler: adminMonitorHandler(svcCtx)},
 
 		{Method: http.MethodGet, Path: "/api/admin/users", Handler: adminUserListHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/admin/users", Handler: adminUserCreateHandler(svcCtx)},
@@ -52,6 +53,18 @@ func adminRoutes(svcCtx *svc.ServiceContext) []rest.Route {
 func adminDashboardHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		l := logic.NewDashboardLogic(r.Context(), svcCtx)
+		resp, err := l.Stats()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, resp)
+	}
+}
+
+func adminMonitorHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		l := logic.NewMonitorLogic(r.Context(), svcCtx)
 		resp, err := l.Stats()
 		if err != nil {
 			fail(w, err)

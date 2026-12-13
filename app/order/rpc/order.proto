@@ -206,6 +206,22 @@ message OrderStatsReply {
   int64 today_revenue_cents = 5;
 }
 
+message NodeUsage {
+  int64 node_id = 1;
+  int64 running_orders = 2;
+  int64 stopped_orders = 3;
+  int64 provisioning_orders = 4;
+  int64 gpu_allocated = 5;
+}
+
+message OrderMonitorReq {}
+message OrderMonitorReply {
+  int64 running_orders = 1;
+  int64 stopped_orders = 2;
+  int64 provisioning_orders = 3;
+  repeated NodeUsage node_usage = 4;
+}
+
 service Order {
   rpc ListPlans(ListPlansReq) returns (ListPlansReply);
   rpc GetPlan(GetPlanReq) returns (GetPlanReply);
@@ -227,4 +243,5 @@ service Order {
   rpc GetOrder(GetOrderReq) returns (GetOrderReply);
   rpc ListOrders(ListOrdersReq) returns (ListOrdersReply);
   rpc OrderStats(OrderStatsReq) returns (OrderStatsReply);
+  rpc OrderMonitor(OrderMonitorReq) returns (OrderMonitorReply);
 }

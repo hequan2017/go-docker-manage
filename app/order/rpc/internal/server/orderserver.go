@@ -73,3 +73,7 @@ func (s *OrderServer) ListOrders(ctx context.Context, in *pb.ListOrdersReq) (*pb
 func (s *OrderServer) OrderStats(ctx context.Context, in *pb.OrderStatsReq) (*pb.OrderStatsReply, error) {
 	return logic.NewStatsLogic(ctx, s.svcCtx).OrderStats(in)
 }
+
+func (s *OrderServer) OrderMonitor(ctx context.Context, in *pb.OrderMonitorReq) (*pb.OrderMonitorReply, error) {
+	return logic.NewStatsLogic(ctx, s.svcCtx).OrderMonitor(in)
+}

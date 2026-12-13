@@ -101,6 +101,7 @@ export const orderApi = {
 
 export const adminApi = {
   dashboard: () => http.get('/admin/dashboard'),
+  monitor: () => http.get('/admin/monitor'),
 
   users: (params) => http.get('/admin/users', { params }),
   createUser: (payload) => http.post('/admin/users', payload),

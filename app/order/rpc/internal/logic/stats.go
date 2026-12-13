@@ -2,6 +2,7 @@ package logic
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/hequan2017/go-docker-manage/app/order/rpc/internal/model"
@@ -65,4 +66,52 @@ func (l *StatsLogic) OrderStats(_ *pb.OrderStatsReq) (*pb.OrderStatsReply, error
 		TotalRevenueCents: prepaid + extras,
 		TodayRevenueCents: todayPrepaid + todayExtras,
 	}, nil
+}
+
+// OrderMonitor 按节点聚合未结束实例数量与已占用的 GPU 卡数,供监控中心展示。
+func (l *StatsLogic) OrderMonitor(_ *pb.OrderMonitorReq) (*pb.OrderMonitorReply, error) {
+	type row struct {
+		NodeID int64
+		Status string
+		Count  int64
+		GPU    int64
+	}
+	var rows []row
+	err := l.svcCtx.DB.Model(&model.Order{}).
+		Select("node_id, status, COUNT(*) AS count, COALESCE(SUM(gpu_count),0) AS gpu").
+		Where("status IN ?", []string{model.OrderProvisioning, model.OrderRunning, model.OrderStopped}).
+		Group("node_id, status").Scan(&rows).Error
+	if err != nil {
+		return nil, status.Error(codes.Internal, "统计实例监控数据失败")
+	}
+	reply := &pb.OrderMonitorReply{}
+	usage := map[int64]*pb.NodeUsage{}
+	for _, r := range rows {
+		u := usage[r.NodeID]
+		if u == nil {
+			u = &pb.NodeUsage{NodeId: r.NodeID}
+			usage[r.NodeID] = u
+		}
+		switch r.Status {
+		case model.OrderRunning:
+			u.RunningOrders += r.Count
+			reply.RunningOrders += r.Count
+		case model.OrderStopped:
+			u.StoppedOrders += r.Count
+			reply.StoppedOrders += r.Count
+		case model.OrderProvisioning:
+			u.ProvisioningOrders += r.Count
+			reply.ProvisioningOrders += r.Count
+		}
+		u.GpuAllocated += r.GPU
+	}
+	ids := make([]int64, 0, len(usage))
+	for id := range usage {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		reply.NodeUsage = append(reply.NodeUsage, usage[id])
+	}
+	return reply, nil
 }
