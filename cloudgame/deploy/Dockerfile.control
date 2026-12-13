@@ -10,8 +10,9 @@
 #   /app/cloudgame/web-player       静态播放页，由控制面 GET /player/ 托管
 #   /data                           SQLite 目录，由 compose 的 control-data 卷挂载
 #
-# 说明：控制面当前只读 YAML，不支持环境变量覆盖配置；容器内路径全部写死在
-# control.container.yaml 里，改配置需要改文件后重新构建镜像。
+# 说明：容器内路径全部写死在 control.container.yaml 里；密钥与 IceServers 可用
+# CG_JWT_SECRET / CG_STREAM_SECRET / CG_NODE_TOKEN / CG_ICE_SERVERS 环境变量覆盖，
+# 其余配置仍需改文件后重新构建镜像。
 
 FROM golang:1.26 AS builder
 

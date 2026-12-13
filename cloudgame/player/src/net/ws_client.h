@@ -47,6 +47,10 @@ class WsClient {
   bool SendText(const std::string& text);
   bool SendBinary(const void* data, size_t len);
 
+  // 主动断开当前连接并让网络线程按退避重连（用于 ICE 失败/peer-left 后长时间收不到新 offer）。
+  // 只置标记，真正的 shutdown 由网络线程在 ReadLoop 里做，避免跨线程关闭 socket。
+  void ForceReconnect() { force_reconnect_.store(true); }
+
   // 遇到不可恢复的关闭码（4001 重复登录 / 4004 协议错误）时由上层调用，停止自动重连。
   void StopReconnecting() { reconnect_allowed_.store(false); }
 
@@ -75,6 +79,7 @@ class WsClient {
 
   std::atomic<bool> stop_{false};
   std::atomic<bool> reconnect_allowed_{true};
+  std::atomic<bool> force_reconnect_{false};
   std::atomic<bool> connected_{false};
   std::atomic<uint64_t> connect_count_{0};
   std::atomic<uintptr_t> socket_{kInvalidSocket};

@@ -43,21 +43,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Cmd+Q 等退出路径：先结束正在计费的会话，避免依赖控制面 90 秒心跳超时。
-    /// 最多等待 3 秒，超时后照常退出，由控制面兜底结算，避免 URLSession 超时卡住退出。
+    /// stop 请求超时 5 秒；失败/超时时让用户确认，不静默退出。
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let appState, appState.player != nil, !finishing else {
             return .terminateNow
         }
         finishing = true
         Task { @MainActor in
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await appState.stopActiveSession() }
-                group.addTask { try? await Task.sleep(nanoseconds: 3_000_000_000) }
-                await group.next()
-                group.cancelAll()
+            let stopped = await appState.stopActiveSession()
+            if !stopped && !confirmQuitWithoutStop() {
+                // 取消退出：留在应用里可按提示重试结束会话（大厅会显示错误提示条）。
+                self.finishing = false
+                sender.reply(toApplicationShouldTerminate: false)
+                return
             }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    /// stop 超时/失败后的退出确认；返回 true 表示仍然退出。
+    private func confirmQuitWithoutStop() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "未能确认会话已结束"
+        alert.informativeText = """
+        结束会话请求超时或失败。退出后控制面会在心跳超时（约 90 秒）后自动结算；也可以取消退出，稍后重试结束会话。
+        """
+        alert.addButton(withTitle: "仍然退出")
+        alert.addButton(withTitle: "取消退出")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }

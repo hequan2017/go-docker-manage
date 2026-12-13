@@ -15,6 +15,7 @@
 
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
+#include "api/audio_options.h"
 #include "api/create_peerconnection_factory.h"
 #include "api/data_buffer.h"
 #include "api/data_channel_interface.h"
@@ -33,7 +34,6 @@
 #include "api/video/video_frame.h"
 #include "api/video/video_source_interface.h"
 #include "api/video_codecs/builtin_video_decoder_factory.h"
-#include "pc/mediastreamtrack.h"
 #include "pc/video_track_source.h"
 #include "rtc_base/location.h"
 #include "rtc_base/thread.h"
@@ -64,79 +64,16 @@ class CapturedVideoSource : public webrtc::VideoTrackSource {
 };
 
 // ---------------------------------------------------------------- 音频
-
-// 外部 PCM 音频源：只维护 observer（AudioTrack 用来感知状态）
-class PcmAudioSource : public webrtc::AudioSourceInterface {
- public:
-  static rtc::scoped_refptr<PcmAudioSource> Create() { return rtc::make_ref_counted<PcmAudioSource>(); }
-
-  void RegisterObserver(ObserverInterface* observer) override {
-    if (!observer) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (std::find(observers_.begin(), observers_.end(), observer) == observers_.end()) {
-      observers_.push_back(observer);
-    }
-    observer->OnChanged();
-  }
-
-  void UnregisterObserver(ObserverInterface* observer) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    observers_.erase(std::remove(observers_.begin(), observers_.end(), observer), observers_.end());
-  }
-
-  SourceState state() const override { return MediaSourceInterface::kLive; }
-  bool remote() const override { return false; }
-
-  PcmAudioSource() = default;
-
- private:
-  std::mutex mutex_;
-  std::vector<ObserverInterface*> observers_;
-};
-
-// 外部 PCM 音频轨道：收集 sink（WebRTC 的 AudioRtpSender 会注册进来），
-// 由 WASAPI 线程调用 PushPcm 直接把 48kHz/2ch/16bit 交给 WebRTC 的 Opus 编码。
-class ExternalAudioTrack : public webrtc::MediaStreamTrack<webrtc::AudioTrackInterface> {
- public:
-  static rtc::scoped_refptr<ExternalAudioTrack> Create(const std::string& id,
-                                                       rtc::scoped_refptr<webrtc::AudioSourceInterface> source) {
-    return rtc::make_ref_counted<ExternalAudioTrack>(id, std::move(source));
-  }
-
-  ExternalAudioTrack(const std::string& id, rtc::scoped_refptr<webrtc::AudioSourceInterface> source)
-      : webrtc::MediaStreamTrack<webrtc::AudioTrackInterface>(id), source_(std::move(source)) {}
-
-  std::string kind() const override { return webrtc::MediaStreamTrackInterface::kAudioKind; }
-  webrtc::AudioSourceInterface* GetSource() const override { return source_.get(); }
-
-  void AddSink(webrtc::AudioTrackSinkInterface* sink) override {
-    if (!sink) return;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (std::find(sinks_.begin(), sinks_.end(), sink) == sinks_.end()) sinks_.push_back(sink);
-    sink_count_.store(sinks_.size());
-  }
-
-  void RemoveSink(webrtc::AudioTrackSinkInterface* sink) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    sinks_.erase(std::remove(sinks_.begin(), sinks_.end(), sink), sinks_.end());
-    sink_count_.store(sinks_.size());
-  }
-
-  void PushPcm(const int16_t* pcm, int frames) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (webrtc::AudioTrackSinkInterface* sink : sinks_) {
-      if (sink) sink->OnData(pcm, 16, 48000, 2, static_cast<size_t>(frames));
-    }
-  }
-
-  size_t sink_count() const { return sink_count_.load(); }
-
- private:
-  rtc::scoped_refptr<webrtc::AudioSourceInterface> source_;
-  std::mutex mutex_;
-  std::vector<webrtc::AudioTrackSinkInterface*> sinks_;
-  std::atomic<size_t> sink_count_{0};
-};
+//
+// WebRTC 模式的音频不再由 agent 采集后用 AddSink 推 PCM：
+// M120 的标准做法是 factory->CreateAudioSource(cricket::AudioOptions()) 建源、
+// factory->CreateAudioTrack(...) 建轨，由 libwebrtc 内置的 AudioDeviceModule 直接采集
+// 系统“默认录音设备”（Windows: 默认通信录音设备），Opus 编码也在 WebRTC 内部完成。
+// 节点侧只需把游戏输出接到虚拟声卡（VB-Cable，见 README「节点音频路由」）。
+//
+// 历史实现（自定义 AudioSourceInterface/AudioTrackInterface + AddSink 推 PCM）已删除：
+// AudioRtpSender 不会向 AudioTrack::AddSink 注册 sink，sink_count 恒为 0，
+// PCM 只会停在内存里，WebRTC 侧永远静音（audit §0-7）。
 
 // ---------------------------------------------------------------- SDP observers
 
@@ -279,8 +216,10 @@ struct WebRtcTransport::Impl {
   rtc::scoped_refptr<webrtc::RtpSenderInterface> video_sender;
   rtc::scoped_refptr<CapturedVideoSource> video_source;
   rtc::scoped_refptr<webrtc::VideoTrackInterface> video_track;
-  rtc::scoped_refptr<PcmAudioSource> audio_source;
-  rtc::scoped_refptr<ExternalAudioTrack> audio_track;
+  // 音频源/轨道由 libwebrtc 内置 ADM 供流：CreateAudioSource + CreateAudioTrack，
+  // 不再接受外部 PCM。二者只在 signaling 线程创建/释放（工厂 API 有线程断言）。
+  rtc::scoped_refptr<webrtc::AudioSourceInterface> audio_source;
+  rtc::scoped_refptr<webrtc::AudioTrackInterface> audio_track;
   rtc::scoped_refptr<webrtc::DataChannelInterface> input_channel;
   rtc::scoped_refptr<webrtc::DataChannelInterface> input_fast_channel;
 
@@ -291,8 +230,8 @@ struct WebRtcTransport::Impl {
   std::shared_ptr<EncoderCounters> counters = std::make_shared<EncoderCounters>();
   std::shared_ptr<EncoderRegistry> registry = std::make_shared<EncoderRegistry>();
 
-  // 保护发送/音频线程会读取的源与轨道指针：ICE 重建会在 signaling 线程替换 audio_track，
-  // 而音频线程同时在 PushPcm，必须用锁复制一份引用后再使用（避免 scoped_refptr 竞争）。
+  // 保护跨线程读取的源/轨道引用：PushFrame 在发送线程取 video_source，
+  // 而 Teardown 在主线程清空；ICE 重建也会在 signaling 线程替换轨道。
   mutable std::mutex track_mutex;
 
   mutable std::mutex mutex;
@@ -301,7 +240,8 @@ struct WebRtcTransport::Impl {
   uint64_t last_bytes = 0;
   uint64_t last_encode_us = 0;
   uint64_t last_samples = 0;
-  bool warned_no_audio_sink = false;
+  // WebRTC 模式已不再接收外部 PCM；万一有旧调用方仍推 PCM，只提示一次。
+  std::atomic<bool> warned_pcm_ignored{false};
 
   // 在 signaling 线程同步/异步执行任务；线程未运行或传输已关闭时返回 false。
   bool InvokeOnSignalingThread(std::function<void()> task);
@@ -356,6 +296,7 @@ void WebRtcTransport::Impl::ClosePeerConnectionOnSignalingThread() {
     std::lock_guard<std::mutex> track_lock(track_mutex);
     if (audio_track) audio_track->set_enabled(false);
     audio_track = nullptr;
+    audio_source = nullptr;
   }
   if (pc) pc->Close();
   pc = nullptr;
@@ -373,9 +314,24 @@ void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std:
     *error = "创建视频轨道失败";
     return;
   }
-  {
-    std::lock_guard<std::mutex> track_lock(track_mutex);
-    audio_track = ExternalAudioTrack::Create("cg-audio", audio_source);
+
+  // 音频：M120 标准路径。CreateAudioSource/CreateAudioTrack 必须在 signaling 线程调用
+  // （工厂内部 DCHECK(signaling_thread()->IsCurrent())）。真正的采集由工厂自建的默认 ADM
+  // （Windows: Core Audio）完成，Opus 编码也由 WebRTC 内部负责。
+  // --no-audio（descriptor.audio=false）时不建源/轨，offer 里没有 m=audio。
+  if (descriptor.audio) {
+    audio_source = factory->CreateAudioSource(cricket::AudioOptions());
+    if (!audio_source) {
+      CG_LOG_WARN("创建音频源失败（本次会话将无声音）");
+    } else {
+      audio_track = factory->CreateAudioTrack("cg-audio", audio_source.get());
+      if (!audio_track) {
+        CG_LOG_WARN("创建音频轨道失败（本次会话将无声音）");
+      }
+    }
+    if (audio_track) {
+      CG_LOG_INFO("WebRTC 音频：内置 ADM 采集“默认录音设备”（VB-Cable 场景应为 CABLE Output）");
+    }
   }
 
   webrtc::PeerConnectionInterface::RTCConfiguration config;
@@ -411,14 +367,24 @@ void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std:
 
   webrtc::RtpTransceiverInit init;
   init.direction = webrtc::RtpTransceiverDirection::kSendOnly;
-  auto video_result = pc->AddTrack(video_track, {"cg-stream"}, init);
+  // M120 的 AddTrack 只有 (track, stream_ids) 与 (track, stream_ids, encodings) 两个重载，
+  // 没有接收 RtpTransceiverInit 的版本；要同时指定 send-only 方向和 stream id 必须用
+  // AddTransceiver(track, init)（init.stream_ids）。旧代码的 AddTrack(..., init) 在真机上编不过。
+  init.stream_ids = {"cg-stream"};
+  auto video_result = pc->AddTransceiver(video_track, init);
   if (!video_result.ok()) {
     *error = std::string("添加视频轨道失败: ") + video_result.error().message();
     return;
   }
-  video_sender = video_result.value();
-  if (descriptor.audio) {
-    auto audio_result = pc->AddTrack(audio_track, {"cg-stream"}, init);
+  video_sender = video_result.value()->sender();
+  if (!video_sender) {
+    *error = "视频 transceiver 未创建 sender";
+    return;
+  }
+  if (descriptor.audio && audio_track) {
+    // 音频必须和视频用同一个 stream id：web-player 的 ontrack 直接把 event.streams[0]
+    // 赋给 video.srcObject，若音频单独一个 MediaStream，会把视频流顶掉（画面变黑）。
+    auto audio_result = pc->AddTransceiver(audio_track, init);
     if (!audio_result.ok()) {
       CG_LOG_WARN("添加音频轨道失败（将无声音）: %s", audio_result.error().message().c_str());
     }
@@ -685,6 +651,9 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
   if (im.started) return true;
   im.descriptor = descriptor;
   im.callbacks = std::move(callbacks);
+  if (!descriptor.audio) {
+    CG_LOG_INFO("未启用音频（--no-audio）：不创建音频轨，stream-info.audio 为 null");
+  }
   im.window_start_ms = win::NowMs();
   im.closed.store(false);
   im.offer_created = false;
@@ -720,6 +689,8 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
 
   im.factory = webrtc::CreatePeerConnectionFactory(
       im.network_thread.get(), im.worker_thread.get(), im.signaling_thread.get(),
+      // default_adm 传 nullptr：libwebrtc 会自建平台默认 ADM（Windows Core Audio），
+      // 采集系统“默认通信录音设备”。这正是 MVP 方案依赖的采集入口。
       /*default_adm=*/nullptr, webrtc::CreateBuiltinAudioEncoderFactory(), webrtc::CreateBuiltinAudioDecoderFactory(),
       std::make_unique<NvencVideoEncoderFactory>(im.counters, im.registry),
       webrtc::CreateBuiltinVideoDecoderFactory(), /*audio_mixer=*/nullptr, /*audio_processing=*/nullptr);
@@ -729,11 +700,10 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
     return false;
   }
 
-  // 视频源/音频源是引用计数对象，可在任意线程创建；Track 在 signaling 线程创建（见下）
+  // 视频源是引用计数对象，可在任意线程创建；视频/音频 Track 都在 signaling 线程创建（见下）
   {
     std::lock_guard<std::mutex> track_lock(im.track_mutex);
     im.video_source = CapturedVideoSource::Create();
-    im.audio_source = PcmAudioSource::Create();
   }
 
   bool ok = false;
@@ -785,6 +755,7 @@ void WebRtcTransport::Impl::Teardown() {
       {
         std::lock_guard<std::mutex> track_lock(track_mutex);
         audio_track = nullptr;
+        audio_source = nullptr;
       }
       offer_created = false;
       ++pc_generation;
@@ -857,13 +828,15 @@ bool WebRtcTransport::PushFrame(const CapturedFrame& frame, std::string* err) {
 
 void WebRtcTransport::PushAudio(const int16_t* pcm, int frames) {
   Impl& im = *impl_;
-  rtc::scoped_refptr<ExternalAudioTrack> audio_track;
-  {
-    std::lock_guard<std::mutex> track_lock(im.track_mutex);
-    audio_track = im.audio_track;
+  (void)pcm;
+  (void)frames;
+  if (!im.started || !im.descriptor.audio) return;
+  // WebRTC 模式的音频由 libwebrtc 内置 ADM 直接采集“默认录音设备”，
+  // agent 的 WASAPI 回环只服务 UDP 回退链路。App 在 WebRTC 模式已不启动音频线程，
+  // 这里保留接口兼容（ITransport 纯虚），但不再接收 PCM。
+  if (!im.warned_pcm_ignored.exchange(true)) {
+    CG_LOG_WARN("WebRTC 模式忽略外部 PCM：音频由内置 ADM 采集默认录音设备（UDP 回退才用 WASAPI 回环）");
   }
-  if (!im.started || !audio_track || !pcm || frames <= 0) return;
-  audio_track->PushPcm(pcm, frames);
 }
 
 void WebRtcTransport::ForceKeyframe() { impl_->registry->ForceKeyframe(); }
@@ -985,23 +958,14 @@ TransportStats WebRtcTransport::stats() const {
   out.frames_sent = frames;
   out.bytes_sent = bytes;
   out.keyframes = im.counters->keyframes.load();
-  // 音频由 WebRTC 内部 Opus 编码，取不到编码后字节数：audioKbps 保持 0（宁缺勿错）。
+  // 音频由 WebRTC 内部 Opus 编码，取不到编码后字节数：audioKbps 报 0（宁缺勿错，
+  // 不要再用 PCM 字节数冒充码率——那是采集侧的固定值，与线上 RTP 无关）。
   out.audio_kbps = 0;
   im.last_frames = frames;
   im.last_bytes = bytes;
   im.last_encode_us = encode_us;
   im.last_samples = samples;
   im.window_start_ms = now;
-
-  bool audio_without_sink = false;
-  {
-    std::lock_guard<std::mutex> track_lock(im.track_mutex);
-    audio_without_sink = im.descriptor.audio && im.audio_track && im.audio_track->sink_count() == 0;
-  }
-  if (audio_without_sink && !im.warned_no_audio_sink) {
-    im.warned_no_audio_sink = true;
-    CG_LOG_WARN("WebRTC 尚未注册音频 sink（AudioRtpSender 未接管外部音轨），音频可能无法发送");
-  }
   return out;
 }
 

@@ -116,8 +116,13 @@ func (s *Server) loadImage(id int64) (*store.Image, error) {
 	return &img, nil
 }
 
-// handleAdminListImages 镜像列表，支持 kind / status 过滤。
+// handleAdminListImages 镜像列表，支持 kind / status 过滤与可选 page/pageSize。
 func (s *Server) handleAdminListImages(w http.ResponseWriter, r *http.Request) {
+	pg, err := parsePagination(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
 	q := s.db.Model(&store.Image{})
 	if kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind"))); kind != "" {
 		if !validImageKind(kind) {
@@ -133,12 +138,17 @@ func (s *Server) handleAdminListImages(w http.ResponseWriter, r *http.Request) {
 		}
 		q = q.Where("status = ?", status)
 	}
-	var list []store.Image
-	if err := q.Order("id ASC").Find(&list).Error; err != nil {
+	list, total, err := pageQuery[store.Image](q, "id ASC", pg, 0)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, imageViews(list))
+	views := imageViews(list)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // handleAdminCreateImage 新建镜像；新登记默认 building，制作完成后再置 ready。

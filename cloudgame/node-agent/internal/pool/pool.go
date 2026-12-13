@@ -152,6 +152,9 @@ type VM struct {
 	ResetAt *time.Time `json:"resetAt,omitempty"`
 	// SessionID 当前会话标识。
 	SessionID string `json:"sessionId,omitempty"`
+	// Draining 部署任务（reinstall/update）标记：本次会话结束后销毁，不再回到池中复用。
+	// 只对 allocated 实例有意义；ready 实例由 RecycleReady 直接销毁。
+	Draining bool `json:"draining,omitempty"`
 	// Resets 自上次硬重置以来的软重置次数。
 	Resets int `json:"resets"`
 	// Failures 累计失败次数。
@@ -587,4 +590,19 @@ func (p *Pool) ensureImageDisks(ctx context.Context) error {
 // 后台操作必须挂在这里，Close 取消池上下文时才能及时中断 PowerShell 进程。
 func (p *Pool) opContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(p.ctx, timeout)
+}
+
+// opContextWith 在池级上下文之上叠加调用方上下文与超时。
+// 部署任务执行需要同时响应“节点代理退出（调用方 ctx 取消）”和“虚拟机池关闭（p.ctx 取消）”，
+// 任一发生都立即中断底层 PowerShell，避免优雅退出被 300 秒命令超时拖住。
+func (p *Pool) opContextWith(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(p.ctx, timeout)
+	if parent == nil || parent == p.ctx {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(parent, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }

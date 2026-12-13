@@ -139,8 +139,13 @@ func normalizeGameStatus(raw string) (string, bool) {
 // priceLimitCents 单价上限（分/分钟），防止后台误填天价。
 const priceLimitCents int64 = 10000
 
-// handleAdminListGames 管理端游戏列表，包含下架游戏。
+// handleAdminListGames 管理端游戏列表，包含下架游戏；支持可选 page/pageSize。
 func (s *Server) handleAdminListGames(w http.ResponseWriter, r *http.Request) {
+	pg, err := parsePagination(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
 	q := s.db.Model(&store.Game{})
 	if raw := strings.TrimSpace(r.URL.Query().Get("status")); raw != "" {
 		status, ok := normalizeGameStatus(raw)
@@ -155,14 +160,20 @@ func (s *Server) handleAdminListGames(w http.ResponseWriter, r *http.Request) {
 	}
 	if keyword := strings.TrimSpace(r.URL.Query().Get("keyword")); keyword != "" {
 		like := "%" + keyword + "%"
-		q = q.Where("name LIKE ? OR publisher LIKE ? OR tags LIKE ?", like, like, like)
+		q = q.Where("name LIKE ? OR publisher LIKE ? OR tags LIKE ? OR description LIKE ? OR platform LIKE ?",
+			like, like, like, like, like)
 	}
-	var list []store.Game
-	if err := q.Order("sort DESC, id ASC").Find(&list).Error; err != nil {
+	list, total, err := pageQuery[store.Game](q, "sort DESC, id ASC", pg, 0)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, gameViews(list))
+	views := gameViews(list)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // handleAdminCreateGame 新建游戏。
@@ -382,16 +393,20 @@ func (s *Server) handleAdminDeleteGame(w http.ResponseWriter, r *http.Request) {
 
 // nodePayload 管理端节点创建/更新请求。
 type nodePayload struct {
-	Name      *string `json:"name"`
-	AgentKey  *string `json:"agentKey"`
-	Region    *string `json:"region"`
-	Host      *string `json:"host"`
-	AgentPort *int    `json:"agentPort"`
-	AgentURL  *string `json:"agentUrl"`
-	Status    *string `json:"status"`
-	Capacity  *int    `json:"capacity"`
-	GPUModel  *string `json:"gpuModel"`
-	GPUCount  *int    `json:"gpuCount"`
+	Name     *string `json:"name"`
+	AgentKey *string `json:"agentKey"`
+	// AgentToken 只写不读：设置/重置节点独立令牌；留空（或传空字符串）表示不修改。
+	AgentToken *string `json:"agentToken"`
+	// ClearAgentToken 显式清除节点令牌；与 AgentToken 同时传非空值会返回 400。
+	ClearAgentToken bool    `json:"clearAgentToken"`
+	Region          *string `json:"region"`
+	Host            *string `json:"host"`
+	AgentPort       *int    `json:"agentPort"`
+	AgentURL        *string `json:"agentUrl"`
+	Status          *string `json:"status"`
+	Capacity        *int    `json:"capacity"`
+	GPUModel        *string `json:"gpuModel"`
+	GPUCount        *int    `json:"gpuCount"`
 }
 
 // normalizeAgentKey 规范化 node-agent 节点标识：允许为空；非空时最长 64 字符，
@@ -456,14 +471,36 @@ func validateNodeFields(port, capacity int) error {
 	return nil
 }
 
-// handleAdminListNodes 节点列表。
+// handleAdminListNodes 节点列表，支持可选 status / keyword / page / pageSize。
 func (s *Server) handleAdminListNodes(w http.ResponseWriter, r *http.Request) {
-	var list []store.Node
-	if err := s.db.Order("id ASC").Find(&list).Error; err != nil {
+	pg, err := parsePagination(r)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, list)
+	q := s.db.Model(&store.Node{})
+	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))); raw != "" {
+		if !validNodeStatus(raw) {
+			writeErr(w, CodeBadRequest, "非法的节点状态: "+raw)
+			return
+		}
+		q = q.Where("status = ?", raw)
+	}
+	if keyword := strings.TrimSpace(r.URL.Query().Get("keyword")); keyword != "" {
+		like := "%" + keyword + "%"
+		q = q.Where("name LIKE ? OR region LIKE ? OR host LIKE ? OR agent_key LIKE ?", like, like, like, like)
+	}
+	list, total, err := pageQuery[store.Node](q, "id ASC", pg, 0)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	views := nodeViews(list)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // handleAdminCreateNode 新建节点。
@@ -533,8 +570,24 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, CodeConflict, "agentKey 已被其他节点使用")
 		return
 	}
+	if p.ClearAgentToken {
+		writeErr(w, CodeBadRequest, "新建节点没有可清除的令牌；如需配置请填写 agentToken")
+		return
+	}
+	agentTokenHash, err := normalizeAgentToken(p.AgentToken)
+	if err != nil {
+		writeErr(w, CodeBadRequest, err.Error())
+		return
+	}
+	if taken, err := s.agentTokenHashTaken(agentTokenHash, 0); err != nil {
+		respondError(w, err)
+		return
+	} else if taken {
+		writeErr(w, CodeConflict, "该节点令牌已被其他节点使用")
+		return
+	}
 
-	node := store.Node{Name: name, AgentKey: agentKey, Host: host, AgentPort: port, Capacity: capacity, Status: status, GPUCount: 1}
+	node := store.Node{Name: name, AgentKey: agentKey, AgentTokenHash: agentTokenHash, Host: host, AgentPort: port, Capacity: capacity, Status: status, GPUCount: 1}
 	if p.Region != nil {
 		node.Region = strings.TrimSpace(*p.Region)
 	}
@@ -564,7 +617,7 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, node)
+	writeOK(w, nodeViewOf(node))
 }
 
 // handleAdminUpdateNode 更新节点，未传字段保持不变。
@@ -673,6 +726,30 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		}
 		node.GPUCount = *p.GPUCount
 	}
+	// agentToken 留空表示不修改；clearAgentToken=true 显式清除；两者同时给非空值视为歧义。
+	agentTokenHash, err := normalizeAgentToken(p.AgentToken)
+	if err != nil {
+		writeErr(w, CodeBadRequest, err.Error())
+		return
+	}
+	if p.ClearAgentToken && agentTokenHash != "" {
+		writeErr(w, CodeBadRequest, "agentToken 与 clearAgentToken 不能同时设置")
+		return
+	}
+	if !p.ClearAgentToken && agentTokenHash != "" {
+		if taken, err := s.agentTokenHashTaken(agentTokenHash, node.ID); err != nil {
+			respondError(w, err)
+			return
+		} else if taken {
+			writeErr(w, CodeConflict, "该节点令牌已被其他节点使用")
+			return
+		}
+	}
+	if p.ClearAgentToken {
+		node.AgentTokenHash = ""
+	} else if agentTokenHash != "" {
+		node.AgentTokenHash = agentTokenHash
+	}
 	if err := s.db.Save(&node).Error; err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			writeErr(w, CodeConflict, "同名节点已存在")
@@ -681,7 +758,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, node)
+	writeOK(w, nodeViewOf(node))
 }
 
 // handleAdminDeleteNode 删除节点；仍有并发或活跃会话时拒绝。
@@ -777,7 +854,7 @@ func (s *Server) handleAdminProbeNode(w http.ResponseWriter, r *http.Request) {
 		message = "TCP 连接失败: " + errText
 	}
 	writeOK(w, map[string]any{
-		"node":      node,
+		"node":      nodeViewOf(node),
 		"address":   addr,
 		"ok":        reachable,
 		"reachable": reachable,
@@ -788,20 +865,35 @@ func (s *Server) handleAdminProbeNode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAdminListSessions 全部会话，支持 status 过滤并附带用户名。
+// handleAdminListSessions 全部会话，支持 status / keyword 过滤并附带用户名。
+// 带 page 时返回 {items,total,page,pageSize}；不带 page 时沿用 limit（默认 50，上限 200）的旧数组响应。
 func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request) {
+	pg, err := parsePagination(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	if status != "" && !validSessionStatus(status) {
 		writeErr(w, CodeBadRequest, "非法的会话状态: "+status)
 		return
 	}
-	limit := queryInt(r, "limit", 50, 200)
 	q := s.db.Model(&store.Session{})
 	if status != "" {
 		q = q.Where("status = ?", status)
 	}
-	var list []store.Session
-	if err := q.Order("id DESC").Limit(limit).Find(&list).Error; err != nil {
+	if keyword := strings.TrimSpace(r.URL.Query().Get("keyword")); keyword != "" {
+		like := "%" + keyword + "%"
+		q = q.Where(
+			"session_no LIKE ? OR game_name LIKE ? OR node_name LIKE ? OR vm_name LIKE ?"+
+				" OR CAST(id AS TEXT) LIKE ? OR CAST(user_id AS TEXT) LIKE ?"+
+				" OR user_id IN (SELECT id FROM users WHERE username LIKE ? OR nickname LIKE ?)"+
+				" OR node_id IN (SELECT id FROM nodes WHERE agent_key LIKE ?)",
+			like, like, like, like, like, like, like, like, like)
+	}
+	limit := queryInt(r, "limit", 50, 200)
+	list, total, err := pageQuery[store.Session](q, "id DESC", pg, limit)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
@@ -849,7 +941,11 @@ func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request)
 		v.AgentKey = agentKeys[list[i].NodeID]
 		views = append(views, v)
 	}
-	writeOK(w, views)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // handleAdminKillSession 管理员强制结束会话（走同一套结算逻辑）。

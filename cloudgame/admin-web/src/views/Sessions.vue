@@ -1,12 +1,13 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList } from '../utils/data'
+import { asPage } from '../utils/data'
 import { durationText, formatDateTime, money, qualityLabel, statusMeta } from '../utils/format'
 
 const loading = ref(false)
@@ -18,11 +19,16 @@ const fetchedAt = ref(0)
 const nowTs = ref(Date.now())
 const loadError = ref('')
 const refreshFailed = ref(false)
+// 服务端分页：默认 20/页；自动刷新与手动刷新都只刷新当前页。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let keywordTimer = null
 
 // 默认 5 秒拉一次；只要存在 creating 会话就切到 2 秒，尽快看到实例分配结果。
 const REFRESH_INTERVAL_MS = 5000
 const CREATING_REFRESH_INTERVAL_MS = 2000
 let inFlight = false
+// 请求进行中筛选/页码又变了：等本次请求结束后立即按最新条件补一次。
+let pendingReload = false
 let refreshTimer = null
 let clockTimer = null
 // 组件卸载后不再重新安排轮询：定时器回调可能在请求进行中触发，单靠 clearTimeout 兜不住。
@@ -38,7 +44,7 @@ const STATUS_FILTERS = [
   { value: 'failed', label: '失败' },
 ]
 
-// 一次拉全量后在本地筛选，便于同时展示各状态计数；数据量大时可改成服务端 status 过滤。
+// 状态计数按当前页统计（顶部同时展示服务端返回的 total）。
 const counts = computed(() => {
   const map = {}
   for (const session of sessions.value) {
@@ -48,29 +54,6 @@ const counts = computed(() => {
 })
 
 const hasCreating = computed(() => (counts.value.creating || 0) > 0)
-
-const filteredSessions = computed(() => {
-  const key = keyword.value.trim().toLowerCase()
-  return sessions.value.filter((session) => {
-    if (statusFilter.value && session.status !== statusFilter.value) return false
-    if (!key) return true
-    const haystack = [
-      session.sessionNo,
-      session.gameName,
-      session.nodeName,
-      session.vmName,
-      session.agentKey,
-      session.username,
-      session.userName,
-      session.id,
-      session.userId,
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-    return haystack.includes(key)
-  })
-})
 
 function userLabel(row) {
   if (row.username) return row.username
@@ -104,13 +87,24 @@ function creatingHint(row) {
 }
 
 async function load({ silent = false } = {}) {
-  if (inFlight) return
+  if (inFlight) {
+    if (!silent) pendingReload = true
+    return
+  }
   inFlight = true
   if (!silent) loading.value = true
   if (!silent) loadError.value = ''
   try {
-    const data = await adminApi.sessions(undefined, silent ? { silent: true } : {})
-    sessions.value = asList(data)
+    const params = { page: paging.page, pageSize: paging.pageSize }
+    if (statusFilter.value) params.status = statusFilter.value
+    const key = keyword.value.trim()
+    if (key) params.keyword = key
+    const data = await adminApi.sessions(params, silent ? { silent: true } : {})
+    const page = asPage(data, paging.pageSize)
+    sessions.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
     fetchedAt.value = Date.now()
     refreshFailed.value = false
     loadError.value = ''
@@ -121,8 +115,42 @@ async function load({ silent = false } = {}) {
   } finally {
     inFlight = false
     if (!silent) loading.value = false
+    if (pendingReload) {
+      pendingReload = false
+      load()
+    }
   }
 }
+
+// 筛选变化统一回到第 1 页；若正在请求则排队，避免旧页数据覆盖新筛选结果。
+function reloadFromFirstPage() {
+  paging.page = 1
+  if (inFlight) pendingReload = true
+  else load()
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  if (inFlight) pendingReload = true
+  else load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  if (inFlight) pendingReload = true
+  else load()
+}
+
+watch(statusFilter, reloadFromFirstPage)
+
+// 关键字输入做 300ms 防抖，避免每敲一个字符都请求一次。
+watch(keyword, () => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(reloadFromFirstPage, 300)
+})
 
 function scheduleRefresh() {
   if (disposed) return
@@ -284,6 +312,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  if (keywordTimer) clearTimeout(keywordTimer)
   if (refreshTimer) clearTimeout(refreshTimer)
   if (clockTimer) clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', handleVisibility)
@@ -322,8 +351,8 @@ onBeforeUnmount(() => {
           />
         </el-select>
         <span class="muted small">
-          运行中 {{ counts.running || 0 }} 路 · 创建中 {{ counts.creating || 0 }} 路 · 欠费
-          {{ counts.arrears || 0 }} 路 · 共 {{ sessions.length }} 条
+          本页运行中 {{ counts.running || 0 }} 路 · 创建中 {{ counts.creating || 0 }} 路 · 欠费
+          {{ counts.arrears || 0 }} 路 · 共 {{ paging.total }} 条
         </span>
         <div class="spacer" />
         <span class="muted small auto-refresh" :title="hasCreating ? '有创建中会话，自动刷新缩短为 2 秒' : '无创建中会话，每 5 秒自动刷新'">
@@ -333,7 +362,7 @@ onBeforeUnmount(() => {
         <span v-if="refreshFailed" class="refresh-warning">自动刷新失败，控制面可能不可用</span>
       </div>
 
-      <el-table v-loading="loading" :data="filteredSessions" style="width: 100%">
+      <el-table v-loading="loading" :data="sessions" style="width: 100%">
         <el-table-column label="会话号" min-width="135">
           <template #default="{ row }">
             <div class="session-no">{{ row.sessionNo || '—' }}</div>
@@ -429,9 +458,22 @@ onBeforeUnmount(() => {
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty description="暂无会话数据" :image-size="80" />
+          <el-empty
+            :description="statusFilter || keyword.trim() ? '当前筛选条件下没有会话' : '暂无会话数据'"
+            :image-size="80"
+          />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog

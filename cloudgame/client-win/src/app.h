@@ -47,6 +47,7 @@ class App {
   void OnKeyDown(WPARAM key);
   void OnAction(const std::string& id);
   void OnCursor();
+  bool HandleEditKey(WPARAM key);
 
   // 文本输入与焦点
   EditState* EditById(const std::string& id);
@@ -71,11 +72,23 @@ class App {
   void ParseGames(const json::Value& data);
   void ParseSessions(const json::Value& data);
 
+  // 钱包：余额 + 最近 50 条流水 + 演示充值
+  void OpenWalletModal();
+  void LoadWallet();
+  void ParseWallet(const json::Value& data);
+  void ProbeDemoRecharge();
+  void OpenRechargeModal();
+  void BackFromRecharge();
+  void SubmitRecharge();
+  void ClearWallet();
+
   // 会话
   void OpenQualityModal(const GameCard& game);
   void CloseModal();
   void StartSession(long long gameId, const std::wstring& quality);
   void StopSession(long long sessionId);
+  // 播放器关闭后重新进入 running 会话：POST /ticket 换新令牌，再用同一套参数拉起播放器。
+  void ResumeSession(long long sessionId);
 
   // sessionId 用于把控制面心跳参数（--control/--control-token/--session-id）透传给播放器。
   bool LaunchPlayer(const std::wstring& wsUrl, const std::wstring& sessionNo,
@@ -104,6 +117,7 @@ class App {
   EditState userEdit_;
   EditState passEdit_;
   EditState nickEdit_;
+  EditState rechargeEdit_;
 
   // 页面状态
   Page page_ = Page::Login;
@@ -124,6 +138,18 @@ class App {
   std::wstring activeCategory_ = L"全部";
   std::vector<SessionRow> sessions_;
   std::wstring sessionsError_;
+
+  // 钱包缓存：退出登录时与余额一起清空
+  std::vector<WalletTx> walletTx_;
+  bool walletLoaded_ = false;
+  std::wstring walletError_;
+  long long walletFrozenCents_ = 0;
+  long long walletTotalRechargeCents_ = 0;
+  long long walletTotalConsumeCents_ = 0;
+  // 控制面是否开放演示充值：钱包接口不返回该开关，首次打开钱包时探测一次。
+  bool demoRechargeKnown_ = false;
+  bool demoRechargeOff_ = false;
+  std::wstring rechargeError_;
 
   // 弹窗
   long long modalGameId_ = 0;
@@ -146,6 +172,11 @@ class App {
   bool inflightSessions_ = false;
   bool inflightCreate_ = false;
   bool inflightStop_ = false;
+  bool inflightWallet_ = false;
+  bool inflightRecharge_ = false;
+  bool inflightProbe_ = false;
+  // 正在申请重连票据的会话 id（0 = 空闲）。同时作为“继续”按钮的禁用条件。
+  long long resumeSessionId_ = 0;
   bool booting_ = false;
   unsigned long long generation_ = 0;
   unsigned long long nextSessionsPoll_ = 0;

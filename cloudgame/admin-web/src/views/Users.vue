@@ -1,12 +1,13 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList } from '../utils/data'
+import { asPage } from '../utils/data'
 import { formatDateTime, money, roleLabel, signedMoney, toCents, yuanText } from '../utils/format'
 import { useAuthStore } from '../store/auth'
 
@@ -17,23 +18,15 @@ const updatingId = ref(null)
 const users = ref([])
 const loadError = ref('')
 const keyword = ref('')
-
-const filteredUsers = computed(() => {
-  const key = keyword.value.trim().toLowerCase()
-  if (!key) return users.value
-  return users.value.filter((user) => {
-    const haystack = [user.username, user.nickname, user.id, user.role]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-    return haystack.includes(key)
-  })
-})
+// 服务端分页：page 从 1 开始，默认 20/页；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let keywordTimer = null
+let loadSeq = 0
 
 const summary = computed(() => {
   const disabled = users.value.filter((user) => user.status === 'disabled').length
   const admins = users.value.filter((user) => user.role === 'admin').length
-  return { total: users.value.length, disabled, admins }
+  return { total: paging.total, disabled, admins }
 })
 
 function isSelf(user) {
@@ -45,18 +38,51 @@ function isDisabled(user) {
 }
 
 async function load() {
-  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    users.value = asList(await adminApi.users())
+    const params = { page: paging.page, pageSize: paging.pageSize }
+    const key = keyword.value.trim()
+    if (key) params.keyword = key
+    const data = await adminApi.users(params)
+    if (seq !== loadSeq) return
+    const page = asPage(data, paging.pageSize)
+    users.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
   } catch (error) {
     // 提示由 axios 拦截器统一处理
-    loadError.value = '用户列表加载失败：' + (error.bizMessage || '未知错误')
+    if (seq === loadSeq) loadError.value = '用户列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
+
+function reloadFromFirstPage() {
+  paging.page = 1
+  load()
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  load()
+}
+
+// 关键字输入做 300ms 防抖；筛选变化后回到第 1 页重新查 total。
+watch(keyword, () => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(reloadFromFirstPage, 300)
+})
 
 async function toggleStatus(user) {
   if (isSelf(user)) {
@@ -144,6 +170,10 @@ async function submitAdjust() {
 }
 
 onMounted(load)
+
+onBeforeUnmount(() => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+})
 </script>
 
 <template>
@@ -170,12 +200,12 @@ onMounted(load)
           </template>
         </el-input>
         <span class="muted small">
-          共 {{ summary.total }} 人 · 管理员 {{ summary.admins }} · 已禁用 {{ summary.disabled }}
+          共 {{ summary.total }} 人 · 本页管理员 {{ summary.admins }} · 已禁用 {{ summary.disabled }}
         </span>
         <div class="spacer" />
       </div>
 
-      <el-table v-loading="loading" :data="filteredUsers" style="width: 100%">
+      <el-table v-loading="loading" :data="users" style="width: 100%">
         <el-table-column label="用户" min-width="200">
           <template #default="{ row }">
             <div class="user-cell">
@@ -234,9 +264,22 @@ onMounted(load)
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty description="暂无用户数据" :image-size="80" />
+          <el-empty
+            :description="keyword.trim() ? '当前关键字没有匹配用户' : '暂无用户数据'"
+            :image-size="80"
+          />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog

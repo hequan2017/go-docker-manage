@@ -133,6 +133,29 @@ type vmAllocation struct {
 	EstimatedReadySeconds int
 }
 
+// vmAllocationError 分配失败原因。
+//
+// status==0 表示网络错误/超时/响应无法解析：节点可能已经完成分配，但控制面没拿到 vmName；
+// status 为 HTTP 状态码时，4xx 是节点明确拒绝（池满/池未配置等），不会留下已分配的实例。
+type vmAllocationError struct {
+	status int
+	msg    string
+}
+
+func (e *vmAllocationError) Error() string { return e.msg }
+
+// uncertain 分配结果是否不确定（节点可能已分配但控制面没拿到 vmName）。
+func (e *vmAllocationError) uncertain() bool {
+	return e.status == 0 || e.status >= 500
+}
+
+// allocationUncertain 判断分配失败是否需要按 sessionNo 兜底释放：
+// 网络错误/超时/5xx/响应不可解析时节点侧可能已把实例置为 allocated。
+func allocationUncertain(err error) bool {
+	var ae *vmAllocationError
+	return errors.As(err, &ae) && ae.uncertain()
+}
+
 // allocateSessionVM 向节点申请一台虚拟机。
 // 200：池命中，已 allocated；202：池空已创建，返回预计等待时间。
 func (s *Server) allocateSessionVM(ctx context.Context, agentURL string, st *store.Session) (*vmAllocation, error) {
@@ -143,17 +166,17 @@ func (s *Server) allocateSessionVM(ctx context.Context, agentURL string, st *sto
 	}
 	res, err := s.callNodeAgent(ctx, http.MethodPost, agentURL, "/api/vms", payload)
 	if err != nil {
-		return nil, fmt.Errorf("请求节点分配虚拟机失败: %w", err)
+		return nil, &vmAllocationError{msg: fmt.Sprintf("请求节点分配虚拟机失败: %v", err)}
 	}
 	if res.Status != http.StatusOK && res.Status != http.StatusAccepted {
-		return nil, fmt.Errorf("节点分配虚拟机失败（HTTP %d）：%s", res.Status, nodeAgentMessage(res.Body))
+		return nil, &vmAllocationError{status: res.Status, msg: fmt.Sprintf("节点分配虚拟机失败（HTTP %d）：%s", res.Status, nodeAgentMessage(res.Body))}
 	}
 	var env nodeAgentEnvelope
 	if err := json.Unmarshal(res.Body, &env); err != nil {
-		return nil, fmt.Errorf("节点分配响应不是合法 JSON: %w", err)
+		return nil, &vmAllocationError{msg: fmt.Sprintf("节点分配响应不是合法 JSON: %v", err)}
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("节点分配虚拟机失败（code=%d）：%s", env.Code, env.Msg)
+		return nil, &vmAllocationError{msg: fmt.Sprintf("节点分配虚拟机失败（code=%d）：%s", env.Code, env.Msg)}
 	}
 	var data struct {
 		VM struct {
@@ -165,7 +188,7 @@ func (s *Server) allocateSessionVM(ctx context.Context, agentURL string, st *sto
 	}
 	if len(env.Data) > 0 {
 		if err := json.Unmarshal(env.Data, &data); err != nil {
-			return nil, fmt.Errorf("解析节点分配结果失败: %w", err)
+			return nil, &vmAllocationError{msg: fmt.Sprintf("解析节点分配结果失败: %v", err)}
 		}
 	}
 	vmName := strings.TrimSpace(data.VMName)
@@ -173,7 +196,7 @@ func (s *Server) allocateSessionVM(ctx context.Context, agentURL string, st *sto
 		vmName = strings.TrimSpace(data.VM.VMName)
 	}
 	if vmName == "" {
-		return nil, errors.New("节点未返回虚拟机名")
+		return nil, &vmAllocationError{msg: "节点未返回虚拟机名"}
 	}
 	estimated := data.EstimatedReadySeconds
 	if res.Status == http.StatusAccepted && estimated <= 0 {
@@ -406,7 +429,8 @@ func (s *Server) failCreatingSession(sessionID int64, reason string) {
 		return
 	}
 	logx.Errorf("会话 %s 创建失败：%s", out.SessionNo, reason)
-	s.releaseVMAsync(out.NodeID, out.VMName, out.SessionNo)
+	// vmName 为空说明控制面没拿到分配结果（超时/5xx）；此时按 sessionNo 兜底回收。
+	s.releaseVMOnFailure(out.NodeID, out.VMName, out.SessionNo)
 }
 
 // startVMPoll 启动后台协程轮询 202 排队的虚拟机状态。
@@ -469,6 +493,9 @@ func (s *Server) pollVMReady(sessionID int64, agentURL, vmName string) {
 
 		wait := time.Until(deadline)
 		if wait <= 0 {
+			// 轮询超时：除了按 vmName 释放，再按 sessionNo 兜底一次（节点侧幂等），
+			// 覆盖节点重启/VM 记录变更导致按名释放找不到实例的情况。
+			s.releaseSessionVMAsync(st.NodeID, st.SessionNo)
 			s.failCreatingSession(sessionID, fmt.Sprintf("等待节点虚拟机就绪超时（%d 秒）", s.cfg.NodeAgent.ReadyTimeoutSeconds))
 			return
 		}
@@ -545,6 +572,89 @@ func (s *Server) releaseVMAsync(nodeID int64, vmName, sessionNo string) {
 		}
 		logx.Infof("已请求节点 %s 释放虚拟机 %s", node.Name, vmName)
 	}()
+}
+
+// releaseSessionVMTimeout 兜底释放的超时：分配失败路径已经让用户等了 NodeAgent.TimeoutMs，
+// 这里只做 best effort，固定 3 秒，避免拖住请求或后台协程。
+const releaseSessionVMTimeout = 3 * time.Second
+
+// releaseVMOnFailure 失败路径的兜底释放：
+//   - 有 vmName：沿用原有按名释放；
+//   - 没有 vmName（分配超时/5xx，控制面没拿到结果）：按 sessionNo 让节点回收，
+//     避免节点侧已 allocated 的实例无人释放。
+func (s *Server) releaseVMOnFailure(nodeID int64, vmName, sessionNo string) {
+	if strings.TrimSpace(vmName) != "" {
+		s.releaseVMAsync(nodeID, vmName, sessionNo)
+		return
+	}
+	s.releaseSessionVMAsync(nodeID, sessionNo)
+}
+
+// releaseSessionVMAsync 异步按会话号兜底释放节点虚拟机（best effort）。
+// 节点侧 release-by-session 幂等：找不到返回 404、已回池返回 noop，重复调用安全。
+func (s *Server) releaseSessionVMAsync(nodeID int64, sessionNo string) {
+	sessionNo = strings.TrimSpace(sessionNo)
+	if sessionNo == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), releaseSessionVMTimeout)
+		defer cancel()
+		if err := s.releaseSessionVM(ctx, nodeID, sessionNo); err != nil {
+			logx.Errorf("按会话兜底释放虚拟机失败（session=%s）: %v", sessionNo, err)
+		}
+	}()
+}
+
+// releaseSessionVM 调用 node-agent POST /api/vms/release-by-session。
+// 404 表示节点上没有绑定该会话的实例（已释放或从未分配），按成功处理；
+// 其他失败返回错误，由调用方决定只记日志。
+func (s *Server) releaseSessionVM(ctx context.Context, nodeID int64, sessionNo string) error {
+	sessionNo = strings.TrimSpace(sessionNo)
+	if sessionNo == "" {
+		return nil
+	}
+	var node store.Node
+	if err := s.db.First(&node, nodeID).Error; err != nil {
+		return fmt.Errorf("读取节点 %d 出错: %w", nodeID, err)
+	}
+	agentURL := strings.TrimRight(strings.TrimSpace(node.AgentURL), "/")
+	if agentURL == "" {
+		logx.Infof("节点 %s 未配置 agentUrl，跳过按会话释放虚拟机（session=%s）", node.Name, sessionNo)
+		return nil
+	}
+	res, err := s.callNodeAgentWithTimeout(ctx, releaseSessionVMTimeout, http.MethodPost, agentURL,
+		"/api/vms/release-by-session", map[string]any{"sessionId": sessionNo, "reset": true})
+	if err != nil {
+		return fmt.Errorf("请求节点按会话释放虚拟机失败: %w", err)
+	}
+	if res.Status == http.StatusNotFound {
+		logx.Infof("节点 %s 上没有会话 %s 的虚拟机（已释放或从未分配），无需兜底释放", node.Name, sessionNo)
+		return nil
+	}
+	if res.Status < 200 || res.Status >= 300 {
+		return fmt.Errorf("节点按会话释放虚拟机失败（HTTP %d）：%s", res.Status, nodeAgentMessage(res.Body))
+	}
+	var env nodeAgentEnvelope
+	if err := json.Unmarshal(res.Body, &env); err != nil {
+		return fmt.Errorf("节点按会话释放响应不是合法 JSON: %w", err)
+	}
+	if env.Code != 0 {
+		return fmt.Errorf("节点按会话释放虚拟机失败（code=%d）：%s", env.Code, env.Msg)
+	}
+	var data struct {
+		Action   string `json:"action"`
+		Released bool   `json:"released"`
+		VMName   string `json:"vmName"`
+	}
+	if len(env.Data) > 0 && string(env.Data) != "null" {
+		if err := json.Unmarshal(env.Data, &data); err != nil {
+			return fmt.Errorf("解析节点按会话释放结果失败: %w", err)
+		}
+	}
+	logx.Infof("已请求节点 %s 按会话 %s 兜底释放虚拟机 %s（action=%s released=%v）",
+		node.Name, sessionNo, data.VMName, data.Action, data.Released)
+	return nil
 }
 
 // reapStuckCreating 兜底回收创建中超过 ReadyTimeoutSeconds 的会话。

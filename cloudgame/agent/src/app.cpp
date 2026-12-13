@@ -374,6 +374,8 @@ void App::SendStreamInfo() {
       .Key("zeroCopy").Bool(zero_copy)
       .Key("encoder").Str("h264_nvenc")
       .Key("agentVersion").Str(kAgentVersion);
+  // --no-audio：不建音频轨，这里如实下发 null（播放端据此不期待音频）。
+  // WebRTC 模式播放端从 RTP 拿音轨，本段只用于叠层显示；UDP 回退才按这段启动 Opus 解码。
   if (descriptor.audio) {
     writer.Key("audio")
         .BeginObject()
@@ -565,9 +567,17 @@ void App::StartMedia() {
 
   capture_thread_ = std::thread(&App::CaptureLoop, this);
   send_thread_ = std::thread(&App::SendLoop, this);
-  if (config_.audio) audio_thread_ = std::thread(&App::AudioLoop, this);
+  // 音频线程只服务 UDP 回退（WASAPI 回环 → Opus → UDP）。
+  // WebRTC 模式由 libwebrtc 内置 ADM 采集系统“默认录音设备”，Opus 也在 WebRTC 内部编码；
+  // agent 若再抓一路回环，既白占设备、PCM 也送不进 RTP（audit §0-7）。
+  const bool udp_audio = config_.audio && config_.transport == TransportMode::kUdp;
+  if (udp_audio) {
+    audio_thread_ = std::thread(&App::AudioLoop, this);
+  } else if (config_.audio) {
+    CG_LOG_INFO("WebRTC 模式音频由内置 ADM 采集默认录音设备，不启动 WASAPI 回环/Opus 线程");
+  }
   stats_thread_ = std::thread(&App::StatsLoop, this);
-  CG_LOG_INFO("媒体管线已启动（采集/发送%s/统计线程）", config_.audio ? "/音频" : "");
+  CG_LOG_INFO("媒体管线已启动（采集/发送%s/统计线程）", udp_audio ? "/音频" : "");
 }
 
 void App::StopMedia() {
@@ -593,7 +603,7 @@ void App::CaptureLoop() {
         "联调请优先 --no-zero-copy");
   }
   std::string error;
-  if (!capture_.Init(config_.width, config_.height, config_.fps, use_gpu, &error)) {
+  if (!capture_.Init(config_.width, config_.height, config_.fps, use_gpu, config_.cursor, &error)) {
     CG_LOG_ERROR("采集初始化失败: %s", error.c_str());
     RequestQuit("采集初始化失败");
     if (com_ok) CoUninitialize();
@@ -671,6 +681,11 @@ void App::SendLoop() {
 }
 
 void App::AudioLoop() {
+  // 防御：WebRTC 模式的音频走内置 ADM，本线程不启动（见 StartMedia）。
+  if (config_.transport != TransportMode::kUdp) {
+    CG_LOG_WARN("音频线程仅用于 UDP 回退，WebRTC 模式不应启动（已忽略）");
+    return;
+  }
   const HRESULT com_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   const bool com_ok = SUCCEEDED(com_result);
 

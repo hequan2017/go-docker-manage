@@ -283,6 +283,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		alloc, allocErr := s.allocateSessionVM(allocCtx, nodeAgentURL, sess)
 		cancel()
 		if allocErr != nil {
+			// 网络错误/超时/5xx 时节点可能已完成分配、但控制面没拿到 vmName；
+			// 先按 sessionNo 兜底释放（best effort，3 秒超时），再走原有的失败回滚。
+			// 节点侧按 sessionId 幂等，与 failCreatingSession 的释放重复也安全。
+			if allocationUncertain(allocErr) {
+				s.releaseSessionVMAsync(sess.NodeID, sess.SessionNo)
+			}
 			s.failCreatingSession(sess.ID, allocErr.Error())
 			logx.Errorf("创建会话 %s 失败：%v", sess.SessionNo, allocErr)
 			writeErr(w, CodeBadGateway, allocErr.Error())

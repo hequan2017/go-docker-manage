@@ -1,0 +1,233 @@
+name: CloudGame CI
+
+# 云游戏工程 CI：Go 控制面/信令 + 端到端、管理后台、macOS 客户端、Windows C++（UDP）。
+# 只改 cloudgame/**、信令或串流令牌包时触发；同分支旧任务自动取消。
+"on":
+  push:
+    paths:
+      - "cloudgame/**"
+      - "app/signaling/**"
+      - "pkg/streamtoken/**"
+      - ".github/workflows/cloudgame.yml"
+  pull_request:
+    paths:
+      - "cloudgame/**"
+      - "app/signaling/**"
+      - "pkg/streamtoken/**"
+      - ".github/workflows/cloudgame.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudgame-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go 构建与端到端
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+
+      - name: 编译全部 Go 包
+        run: go build ./...
+
+      - name: 静态检查 cloudgame / signaling / streamtoken
+        run: go vet ./cloudgame/... ./app/signaling/... ./pkg/streamtoken/...
+
+      - name: 运行 Go 单元测试
+        run: go test ./...
+
+      - name: 启动 control(18090) 与 signaling(18443) 并等待健康检查
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/cg-ci"
+          mkdir -p "$work"
+
+          # 配置文件写到临时目录，只改监听端口、数据库路径与控制面下发的信令地址。
+          sed -e 's#0.0.0.0:8090#127.0.0.1:18090#' -e "s#data/control.db#$work/control.db#" -e 's#ws://127.0.0.1:8443/ws#ws://127.0.0.1:18443/ws#' cloudgame/control/etc/control.yaml > "$work/control.yaml"
+          sed 's#0.0.0.0:8443#127.0.0.1:18443#' app/signaling/etc/signaling.yaml > "$work/signaling.yaml"
+
+          go build -o "$work/control" ./cloudgame/control
+          go build -o "$work/signaling" ./app/signaling
+          go build -o "$work/e2e" ./cloudgame/tools/e2e
+
+          # 每次运行生成临时密钥（不写死、不入库）；control 与 signaling 的共享密钥必须一致。
+          export CG_JWT_SECRET="$(openssl rand -hex 32)"
+          export CG_STREAM_SECRET="$(openssl rand -hex 32)"
+          export CG_CONTROL_KEY="$(openssl rand -hex 32)"
+
+          nohup "$work/control" -f "$work/control.yaml" > "$work/control.log" 2>&1 < /dev/null &
+          echo $! > "$work/control.pid"
+          nohup "$work/signaling" -f "$work/signaling.yaml" > "$work/signaling.log" 2>&1 < /dev/null &
+          echo $! > "$work/signaling.pid"
+
+          wait_for() {
+            local name="$1" url="$2"
+            for _ in $(seq 1 60); do
+              if curl -fsS "$url" >/dev/null 2>&1; then
+                echo "$name 就绪：$url"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "::error::$name 未在 60 秒内就绪（$url）"
+            tail -n 100 "$work/$name.log" || true
+            return 1
+          }
+          wait_for control "http://127.0.0.1:18090/api/health"
+          wait_for signaling "http://127.0.0.1:18443/healthz"
+
+      - name: 运行端到端冒烟（控制面 + 信令房间）
+        run: |
+          "$RUNNER_TEMP/cg-ci/e2e" -control http://127.0.0.1:18090 -signaling ws://127.0.0.1:18443/ws
+
+      - name: 上传服务日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-service-logs
+          path: ${{ runner.temp }}/cg-ci/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  admin:
+    name: 管理后台构建
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudgame/admin-web
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloudgame/admin-web/package-lock.json
+
+      - name: 安装前端依赖（有 lock 用 npm ci）
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: 构建管理后台
+        run: npm run build
+
+  macos:
+    name: macOS 客户端构建
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: cloudgame/client-mac
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 查看 Swift 版本
+        run: swift --version
+
+      - name: 构建 macOS 客户端
+        run: swift build --build-system native
+
+  windows:
+    name: Windows C++ 构建（UDP / 无 WebRTC）
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备日志目录
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path logs | Out-Null
+
+      - name: 定位 vcpkg 并读取版本
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (-not $root) { $root = 'C:/vcpkg' }
+          if (-not (Test-Path (Join-Path $root 'vcpkg.exe'))) {
+            & (Join-Path $root 'bootstrap-vcpkg.bat')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $rev = 'unknown'
+          $candidate = (& git -C $root rev-parse HEAD 2>$null)
+          if ($LASTEXITCODE -eq 0 -and $candidate) { $rev = $candidate.Trim() }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "rev=$rev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "vcpkg 根目录: $root（revision: $rev）"
+
+      - name: 缓存 vcpkg 二进制产物
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ steps.vcpkg.outputs.rev }}-x64-windows-ffmpeg-opus
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ steps.vcpkg.outputs.rev }}-x64-windows-
+
+      - name: 启用 vcpkg 二进制缓存
+        shell: pwsh
+        run: |
+          $cache = Join-Path $env:GITHUB_WORKSPACE 'vcpkg-cache'
+          New-Item -ItemType Directory -Force -Path $cache | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "二进制缓存目录: $cache"
+
+      - name: 安装 FFmpeg 与 Opus（vcpkg，x64-windows）
+        shell: pwsh
+        run: |
+          & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install ffmpeg:x64-windows opus:x64-windows --clean-after-build 2>&1 | Tee-Object -FilePath logs/vcpkg-install.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 配置并构建 agent（CG_ENABLE_WEBRTC=OFF）
+        shell: pwsh
+        run: |
+          cmake -S cloudgame/agent -B build-agent -DCG_ENABLE_WEBRTC=OFF -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DCMAKE_PREFIX_PATH="$env:VCPKG_ROOT/installed/x64-windows" 2>&1 | Tee-Object -FilePath logs/configure-agent.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-agent --config Release 2>&1 | Tee-Object -FilePath logs/build-agent.log
+          exit $LASTEXITCODE
+
+      - name: 配置并构建 player（CG_ENABLE_WEBRTC=OFF）
+        shell: pwsh
+        run: |
+          cmake -S cloudgame/player -B build-player -DCG_ENABLE_WEBRTC=OFF -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DCMAKE_PREFIX_PATH="$env:VCPKG_ROOT/installed/x64-windows" 2>&1 | Tee-Object -FilePath logs/configure-player.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-player --config Release 2>&1 | Tee-Object -FilePath logs/build-player.log
+          exit $LASTEXITCODE
+
+      - name: 构建 client-win（Win32 / D2D / WinHTTP）
+        shell: pwsh
+        run: |
+          cmake -S cloudgame/client-win -B build-client-win 2>&1 | Tee-Object -FilePath logs/configure-client-win.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-client-win --config Release 2>&1 | Tee-Object -FilePath logs/build-client-win.log
+          exit $LASTEXITCODE
+
+      - name: 上传 CMake 日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cmake-logs
+          path: |
+            logs/*.log
+            build-agent/CMakeFiles/*.log
+            build-player/CMakeFiles/*.log
+            build-client-win/CMakeFiles/*.log
+          if-no-files-found: ignore
+          retention-days: 7

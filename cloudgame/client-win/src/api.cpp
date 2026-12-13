@@ -156,7 +156,7 @@ std::string DescribeWinHttpError(DWORD code) {
       break;
     case ERROR_WINHTTP_INVALID_URL:
     case ERROR_WINHTTP_UNRECOGNIZED_SCHEME:
-      hint = L"服务器地址格式不正确（应形如 http://127.0.0.1:8090）";
+      hint = L"服务器地址格式不正确（应形如 http://服务器地址:端口）";
       break;
     case ERROR_NOT_ENOUGH_MEMORY:
       hint = L"内存不足，请求未发出";
@@ -359,7 +359,7 @@ HttpResponse ApiClient::DoRequest(HINTERNET session, const Job& job) {
 
   ParsedBase base;
   if (!ParseBaseUrl(job.baseUrl, base)) {
-    result.error = ErrorText(L"服务器地址无效（应形如 http://127.0.0.1:8090）");
+    result.error = ErrorText(L"服务器地址无效（应形如 http://服务器地址:端口）");
     return result;
   }
 

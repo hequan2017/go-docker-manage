@@ -59,6 +59,8 @@ func main() {
 	}); err != nil {
 		logx.Must(err)
 	}
+	// 每节点独立令牌：启动时统计未配置 agentToken 的节点并打安全告警。
+	api.WarnNodesWithoutAgentToken(db)
 
 	logx.Infof("控制面配置：监听=%s 数据库=%s 信令=%s 播放页目录=%s 预授权=%d 分钟",
 		c.ListenOn, c.DB.Path, c.Signaling.BaseURL, c.WebPlayer.Dir, c.Stream.PreAuthorizeMinutes)

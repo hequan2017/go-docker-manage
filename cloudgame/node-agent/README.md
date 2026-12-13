@@ -61,6 +61,7 @@ cloudgame/node-agent/
   internal/pool/           # 预热池、状态机、pool.json、补池与巡检
   internal/api/            # HTTP JSON 接口
   internal/control/        # 控制面心跳
+  internal/deploy/         # 控制面部署任务轮询与 reset/reinstall/update 执行
   README.md
 ```
 
@@ -116,9 +117,11 @@ GOOS=windows GOARCH=amd64 go build -o cg-node-agent.exe ./cloudgame/node-agent
 | `ResetScriptPath` | `C:\cg\reset-session.ps1` | **guest 内**软重置脚本路径。 |
 | `AgentExe` | `C:\cg\agent\cg-agent.exe` | **guest 内** cg-agent 路径；`launch` 接口启动它。 |
 | `LaunchTimeoutSeconds` | `15` | 通过 PowerShell Direct 在 guest 内启动 cg-agent 的超时。 |
-| `ControlURL` / `Token` | 空 | 控制面地址与 Bearer Token；为空关闭心跳。 |
+| `ControlURL` / `Token` | 空 | 控制面地址与该节点的独立令牌；`Token` 每台节点必须不同，并与管理端节点 `agentToken` 一致；为空关闭心跳。 |
+| `TaskEnabled` | `true` | 部署任务轮询开关；`ControlURL`/`Token` 任一为空时自动关闭。 |
+| `TaskPollSeconds` | `5` | 部署任务空闲轮询间隔；领取失败按 5s→30s 指数退避。 |
 | `HeartbeatSeconds` | `10` | 心跳间隔。 |
-| `APIToken` | 空 | 入站共享令牌；非空时 `/api/*` 需要 `Authorization: Bearer`。 |
+| `APIToken` | 空 | 入站管理接口共享令牌（控制面调用时携带，对应 control 的 `NodeAgent.Token` / `CG_NODE_TOKEN`）；非空时 `/api/*` 需要 `Authorization: Bearer`。与上面的节点 `Token` 是两枚不同的令牌。 |
 | `PowerShellPath` | `powershell.exe` | PowerShell 可执行文件。 |
 | `VMPrefix` | `cg` | 虚拟机名前缀，同一宿主机唯一。 |
 
@@ -204,11 +207,88 @@ Content-Type: application/json
 {"activeSessions":2,"capacity":8,"status":"online"}
 ```
 
-- 控制面按 `Authorization: Bearer {Token}` 常量时间校验（见 [`../docs/integration.md`](../docs/integration.md) §1）；node-agent 现有实现已按该格式发送，无需额外字段；
+- 控制面按 `Authorization: Bearer {Token}` 的 SHA-256 哈希定位节点（见 [`../docs/integration.md`](../docs/integration.md) §0/§1）；node-agent 现有实现已按该格式发送，无需额外字段；
+- **每个节点生成不同 `Token`**（例如 `openssl rand -hex 32`），在管理后台创建/编辑节点时填入同一个值；
+  控制面只保存 SHA-256，按令牌定位节点并校验心跳路径 `nodeKey` 必须属于该节点，跨节点心跳返回 403。
+  节点未配置独立令牌时才回退全局 `NodeAgent.Token`（仅开发，控制面会打安全警告）。
+- `Token` 是节点心跳/领取任务的身份；`APIToken` 是控制面主动调用本节点管理接口的共享令牌，两者不要混用。
 - `activeSessions` = 当前 `allocated` 数量；`capacity` = `MaxVMs`；
 - 连续创建/重置失败 ≥3 次时 `status=degraded`，恢复后自动变回 `online`；
 - 未配置不报；请求失败只记 `logx.Errorf`，不阻塞池操作，下一周期自动重试。
-## 9. HTTP API
+## 9. 部署任务执行（reset / reinstall / update）
+
+控制面 [`pc-farm-api.md`](../docs/pc-farm-api.md) 的部署任务由 node-agent 主动轮询领取并串行执行；
+同一节点同一时间只处理一个任务（控制面也限制每节点最多 1 个未完成任务）。
+
+### 9.1 配置与协议
+
+轮询复用控制面心跳的 `ControlURL` 与节点独立令牌 `Token`：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `TaskEnabled` | `true` | 部署任务轮询开关。 |
+| `TaskPollSeconds` | `5` | 空闲轮询间隔。 |
+| `ControlURL` / `Token` | 空 | 两者任一为空时轮询自动关闭并记录日志。 |
+
+```http
+GET {ControlURL}/api/node-agent/tasks
+X-Node-Token: {Token}
+
+POST {ControlURL}/api/node-agent/tasks/{id}/result
+X-Node-Token: {Token}
+Content-Type: application/json
+
+{"status":"success","progress":100,"message":"reset 完成：..."}
+```
+
+- 控制面按令牌哈希定位节点，query `nodeId` 可带可不带；只有 `NodeID` 为纯数字时才会附带，
+  用于未配置独立令牌的全局令牌回退模式。
+- 空任务返回 `{"task":null}`，节点继续按 `TaskPollSeconds` 轮询。
+- 领取失败（网络错误、5xx、401 等）按 5s → 10s → 20s → 30s 指数退避，成功后恢复空闲间隔。
+- 成功回报固定 `progress=100`；失败回报 `status=failed` 并带中文原因（≤255 字符），
+  管理员可在后台「失败重试」把任务重置为 pending。
+- 控制面 `/result` 只接受终态 success/failed，因此进度随终态一次性回报，不做中途进度上报。
+
+### 9.2 执行语义
+
+| 动作 | 行为 |
+|---|---|
+| `reset` | 对**所有** ready 实例通过 PowerShell Direct 执行 guest 内 `reset-session.ps1` 软重置；`allocated` 跳过，不打断正在游戏的会话。单台软重置失败立即同步硬重置；硬重置仍失败的实例置 `failed` 交给巡检销毁重建，任务回报 failed 并列出实例名。 |
+| `reinstall` | 先把所有 `allocated` 实例标记 `draining`：本次会话结束后销毁，不再回到池中复用。然后销毁全部 ready 实例，并按 `Pools` 当前配置触发补池重建。 |
+| `update` | 与 reinstall 相同，但只处理与任务镜像匹配的池：优先 `Pools[].ImageID == task.imageName`（推荐），其次匹配数字 `task.imageId` 的字符串形式；没有匹配的活动池时直接 failed 并说明。 |
+
+- 因此节点 `Pools[].ImageID` 应与控制面镜像 `name` 一致，或直接写成镜像主键字符串；否则 update 会以
+  「没有与镜像 ... 匹配的活动预热池」失败。
+- 重建由池内补池协程异步完成（受 `PrewarmCount`、`MaxVMs`、`MaxConcurrentCreates` 约束），
+  任务在销毁与补池触发后回报成功；新实例就绪情况可用 `GET /api/pool` 观察。
+- 批量操作只处理**任务开始时**的快照：执行期间被新分配的实例不会被误删；单台失败不阻断其余实例。
+- reinstall/update 只重建虚拟机与会话差分盘，**不替换** `images/<image>/system.vhdx` / `games/*.vhdx`；
+  镜像文件本身需由镜像流水线或运维先更新到节点，再下发任务。
+- 锁粒度：`pool.json`/状态迁移在进程内互斥锁内完成，对 Hyper-V 的软硬重置与销毁在锁外执行，
+  不阻塞分配、释放与补池。
+- `draining` 标记写入 `pool.json` 的 `draining` 字段，重启后仍然生效；释放时直接销毁，不再复用。
+
+### 9.3 失败、重试与退出
+
+- 任务失败后控制面状态为 `failed`，后台重试会重置为 `pending`；reset/reinstall/update 都按
+  “当前池状态 + 当前配置”重新收敛，可安全重复执行。
+- `ctx` 取消（Ctrl+C / 服务停止）后停止轮询；正在执行的任务会中断底层 PowerShell，
+  并用独立 10s 超时尽量回报 failed（说明任务未完成、请重试）。
+- 结果回报失败会短重试 3 次；仍失败则只记日志，任务在控制面保持 running。
+  当前控制面只支持 failed 任务重试，running 任务需要管理员核查处理。
+
+### 9.4 验证
+
+```bash
+go test -race ./cloudgame/node-agent/...
+```
+
+- 单测使用假控制面 + 假 Hyper-V 后端覆盖：reset 软/硬重置与双重失败、reinstall 的 drain 与重建、
+  update 的镜像过滤与无匹配池、空任务轮询、401 退避、退出时回报 failed、长消息截断。
+- 真机验收：控制面创建 reset/reinstall/update 任务 → 任务 running → success（progress=100）；
+  节点 `GET /api/pool` 的 ready 数量按池配置恢复；失败任务 message 带中文原因且可重试。
+
+## 10. HTTP API
 
 统一响应：`{"code":0,"msg":"ok","data":...}`；错误 HTTP 状态由 `code/100` 推导。
 配置 `APIToken` 后，除 `/healthz` 外都需要 `Authorization: Bearer <token>`（或 `X-Node-Token`）。
@@ -219,6 +299,7 @@ Content-Type: application/json
 | GET | `/api/pool` | 各池 `ready/allocated/creating/resetting/failed`、`capacity`、`prewarmTarget`。 |
 | GET | `/api/vms` | 全部 VM 快照与池汇总。 |
 | POST | `/api/vms` | 分配；命中返回 200，池空返回 202 + 排队信息。 |
+| POST | `/api/vms/release-by-session` | 分配超时/5xx 时控制面按 `sessionId` 兜底释放；幂等（找不到 404，已回池 noop）。 |
 | POST | `/api/vms/{name}/launch` | 在已分配的 VM 内启动 cg-agent；同一 `sessionNo` 幂等。 |
 | POST | `/api/vms/{name}/release` | 释放；默认软重置回池，`{"reset":false}` 丢弃重建；重复释放幂等（见下）。 |
 | POST | `/api/vms/{name}/reset?hard=1` | 管理端重置；`hard=1` 后台硬重置，默认软重置。 |
@@ -290,6 +371,25 @@ Content-Type: application/json
 
 会话不一致返回 409，避免“旧会话的延迟释放”重置掉已经复用同一实例的新会话。
 
+### 按会话兜底释放（分配超时）
+
+控制面调用 `POST /api/vms` 时可能遇到网络超时或网关 5xx：节点侧已经分配成功，但控制面没拿到
+`vmName`，随后也无法调用 `POST /api/vms/{name}/release`。这时控制面用分配时的 `sessionNo` 调：
+
+`POST /api/vms/release-by-session`
+
+```json
+{"sessionId": "CG202612130001", "reset": true}
+```
+
+- `sessionId` 必填；节点按 `VM.SessionID` 查找实例，释放语义与按名释放完全一致（软/硬重置、
+  `reset=false` 销毁、`creating` 解除绑定、`resetting` 不重复重置）。
+- 幂等：找不到绑定该会话的实例返回 **404**（已释放或从未分配）；实例已 `ready` 但绑定仍在时返回
+  `200 {action:"noop",released:false}`（正常释放会清空绑定，重复调用即 404）；重复调用不会再次重置
+  （`reset_in_progress` 为 202）。
+- 成功返回 `{sessionId,vmName,vm,action,accepted,released,elapsedMs,pool}`；`accepted=true` 时 HTTP 202。
+- 控制面只在分配结果不确定时调用（best effort，3 秒超时）；按名释放路径保持不变，两者重复也安全。
+
 PowerShell 调用示例：
 
 ```powershell
@@ -314,13 +414,15 @@ Invoke-RestMethod "$base/api/vms/$($alloc.data.vmName)/launch" -Method Post -Con
 
 # 释放：默认软重置；请求体传空对象，避免部分客户端不发 POST 体
 Invoke-RestMethod "$base/api/vms/$($alloc.data.vmName)/release" -Method Post -ContentType application/json -Body '{}' -Headers $headers
+# 分配超时拿不到 vmName 时，按 sessionId 兜底释放
+Invoke-RestMethod "$base/api/vms/release-by-session" -Method Post -ContentType application/json -Body '{"sessionId":"demo-1"}' -Headers $headers
 # 强制硬重置
 Invoke-RestMethod "$base/api/vms/$($alloc.data.vmName)/reset?hard=1" -Method Post -Headers $headers
 # 手动补池
 Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType application/json -Body '{"count":1}' -Headers $headers
 ```
 
-## 10. 池化验证步骤（分配 → 释放 → 再分配）
+## 11. 池化验证步骤（分配 → 释放 → 再分配）
 
 以下步骤在真实 Windows + Hyper-V 节点执行，用于验收“用完不重装、只丢弃会话盘”：
 
@@ -352,7 +454,7 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
 8. **故障自愈**：外部 `Stop-VM` 一台 ready 实例，等待一个 `HealthCheckSeconds`，
    日志应出现“标记为 failed”“已销毁异常虚拟机”，补池后重新出现 ready。
 
-## 11. 重启、持久化与镜像切换
+## 12. 重启、持久化与镜像切换
 
 - 正常退出会保存 `pool.json`；重启后加载记录并对照 Hyper-V：
   - `ready` 仍 Running 且心跳 OK → 保留；
@@ -364,9 +466,11 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
   不在当前 `Pools` 里的旧池自动视为 `draining`：ready 实例被销毁，allocated 实例释放后销毁，不再补池。
 - 单实例：`pool.json.lock` 防止两个进程同时写；进程异常退出留下的锁需要确认无实例后手动删除。
 - 异常退出留下的 `creating` 记录会占用 `MaxVMs` 名额，启动巡检会销毁并释放。
-## 12. 安全与运维
+## 13. 安全与运维
 
 - HTTP 只监听内网；启用 `APIToken`，控制面调用带 `Authorization: Bearer`。
+- 每个节点使用独立 `Token` 并在管理端登记（只存哈希）；不要在多台节点复用同一个节点令牌，
+  泄露时只需在管理端重置该节点令牌并同步修改本机 `Token`。
 - guest 凭据优先级：`GuestCredentialFile` > `GuestUser/GuestPassword`；
   推荐 ACL 限制的 JSON 文件或 `${ENV}` 注入，不要把密码提交到仓库。
 - PowerShell Direct 需要宿主机管理员；guest 账号只需本地管理员权限。
@@ -389,7 +493,7 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
 | 分配 409 池满 | 查看 `/api/pool` 的 allocated/failed/draining；清理异常实例或提高 `MaxVMs`。 |
 | 服务启动即退出 | 用前台运行看日志；服务路径必须绝对，`Log.Mode` 建议 file。 |
 
-## 13. 已知限制
+## 14. 已知限制
 
 - `guestHost` 暂不由 node-agent 填写，控制面需要 guest agent 注册/心跳获取地址；
 - 当前不支持 Hyper-V checkpoint/快照/热迁移（GPU-P 本身不支持）；
@@ -398,7 +502,7 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
 - guest 内重置脚本不处理注册表/驱动回滚，异常系统状态应走硬重置或换镜像；
 - 未实现会话存档同步、DDA 整卡独占、裸机 PC Farm 形态。
 
-## 14. 测试覆盖
+## 15. 测试覆盖
 
 `go test ./cloudgame/node-agent/...` 使用假 PowerShell/Hyper-V 后端覆盖：
 
@@ -408,3 +512,5 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
   `DELETE` 删/留差分盘、补池并发上限、异常 ready 销毁重建、孤儿清理、文件锁、状态重启恢复；
 - HTTP 路由、202/200 语义、错误码、共享令牌；
 - 控制面心跳请求体/路径/Token/失败容错。
+- 部署任务：假控制面空任务轮询/401 退避/终态回报/退出回报，reset 跳过 allocated 与软重置失败转硬重置、
+  reinstall 的 drain + 销毁重建、update 的镜像过滤与无匹配池、`DrainAllocated` 释放后销毁不复用。

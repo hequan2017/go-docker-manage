@@ -41,6 +41,7 @@ constexpr float kCardGap = 20.0f;
 constexpr float kCardRadius = 14.0f;
 constexpr float kInputPadX = 14.0f;
 constexpr float kRowH = 60.0f;
+constexpr float kWalletRowH = 44.0f;
 
 D2D1_RECT_F RectF(float l, float t, float r, float b) {
   return D2D1_RECT_F{l, t, r, b};
@@ -71,6 +72,10 @@ std::string IdForStop(long long id) {
   return "btn:stop:" + std::to_string(id);
 }
 
+std::string IdForResume(long long id) {
+  return "btn:resume:" + std::to_string(id);
+}
+
 bool MatchesFilter(const UiModel& model, const GameCard& game) {
   if (model.activeCategory.empty() || model.activeCategory == L"全部") return true;
   return game.category == model.activeCategory;
@@ -96,6 +101,22 @@ std::wstring StatusLabel(const std::wstring& status) {
   if (status == L"arrears") return L"欠费";
   if (status.empty()) return L"未知";
   return status;
+}
+
+// 钱包流水类型统一转中文，未知类型原样展示，避免服务端新增类型时显示空白。
+std::wstring TxTypeLabel(const std::wstring& type) {
+  if (type == L"recharge") return L"充值";
+  if (type == L"consume") return L"消费";
+  if (type == L"bonus") return L"赠送";
+  if (type == L"adjust") return L"调账";
+  if (type.empty()) return L"其它";
+  return type;
+}
+
+// 入账显示 +¥x.xx，扣费沿用 FormatMoneyW 的负号。
+std::wstring TxAmountText(long long cents) {
+  if (cents > 0) return L"+" + FormatMoneyW(static_cast<int64_t>(cents));
+  return FormatMoneyW(static_cast<int64_t>(cents));
 }
 
 bool CanStop(const std::wstring& status) {
@@ -140,12 +161,35 @@ SessionColumns ComputeColumns(const D2D1_RECT_F& view) {
   SessionColumns c{};
   c.no = view.left + 20.0f;
   c.actionRight = view.right - 18.0f;
-  c.action = c.actionRight - 80.0f;
+  // 操作列放“继续 + 结束”两个按钮（2×58 + 8 间距 + 内边距），比只放“结束”宽 64。
+  c.action = c.actionRight - 144.0f;
   c.cost = c.action - 12.0f - 110.0f;
   c.duration = c.cost - 96.0f;
   c.quality = c.duration - 100.0f;
   c.status = c.quality - 96.0f;
   c.game = c.no + 190.0f;
+  return c;
+}
+
+struct WalletColumns {
+  float type;
+  float amount;
+  float balance;
+  float remark;
+  float remarkRight;
+  float time;
+  float timeRight;
+};
+
+WalletColumns ComputeWalletColumns(const D2D1_RECT_F& list) {
+  WalletColumns c{};
+  c.type = list.left + 14.0f;
+  c.timeRight = list.right - 12.0f;
+  c.time = c.timeRight - 148.0f;
+  c.balance = c.time - 12.0f - 108.0f;
+  c.amount = c.balance - 12.0f - 118.0f;
+  c.remark = c.type + 78.0f;
+  c.remarkRight = c.amount - 12.0f;
   return c;
 }
 
@@ -360,11 +404,16 @@ void Ui::SetHover(const std::string& id) {
 void Ui::ResetScroll() {
   scrollGames_ = 0.0f;
   scrollSessions_ = 0.0f;
+  scrollWallet_ = 0.0f;
+}
+
+void Ui::ResetWalletScroll() {
+  scrollWallet_ = 0.0f;
 }
 
 bool Ui::IsEditId(const std::string& id) {
   return id == "input:server" || id == "input:user" || id == "input:pass" ||
-         id == "input:nick";
+         id == "input:nick" || id == "input:recharge";
 }
 
 bool Ui::InputRect(const std::string& id, D2D1_RECT_F& out) const {
@@ -382,6 +431,10 @@ bool Ui::InputRect(const std::string& id, D2D1_RECT_F& out) const {
   }
   if (id == "input:nick") {
     out = nickField_;
+    return true;
+  }
+  if (id == "input:recharge") {
+    out = rechargeField_;
     return true;
   }
   return false;
@@ -549,6 +602,7 @@ void Ui::Layout(const UiModel& model) {
   visibleGames_.clear();
   cardRects_.clear();
   sessionRows_.clear();
+  sessionResumeRects_.clear();
   sessionStopRects_.clear();
   qualityRects_.clear();
 
@@ -563,6 +617,16 @@ void Ui::Layout(const UiModel& model) {
   } else if (model.modal == ModalKind::ConfirmStop) {
     hits_.clear();
     LayoutStopModal(model);
+  } else if (model.modal == ModalKind::Wallet) {
+    hits_.clear();
+    LayoutWalletModal(model);
+  } else if (model.modal == ModalKind::Recharge) {
+    // 充值对话框叠在钱包之上：先算钱包面板用于绘制，再清掉它的命中，
+    // 保证打开充值后只有充值对话框可交互（“取消”回到钱包，不是直接关闭）。
+    hits_.clear();
+    LayoutWalletModal(model);
+    hits_.clear();
+    LayoutRechargeModal(model);
   }
 }
 
@@ -627,6 +691,7 @@ void Ui::LayoutLobby(const UiModel& model) {
 
   AddHit("btn:tab:games", tabGames_);
   AddHit("btn:tab:sessions", tabSessions_);
+  AddHit("btn:wallet", balancePill_);
   AddHit("btn:refresh", refreshBtn_);
   AddHit("btn:logout", logoutBtn_);
 
@@ -689,13 +754,24 @@ void Ui::LayoutSessions(const UiModel& model) {
   scrollSessions_ = std::min(std::max(0.0f, scrollSessions_), maxScroll);
 
   sessionRows_.clear();
+  sessionResumeRects_.clear();
   sessionStopRects_.clear();
   for (size_t i = 0; i < model.sessions.size(); ++i) {
     const float top = sessionList_.top - scrollSessions_ + static_cast<float>(i) * kRowH;
     D2D1_RECT_F row = RectF(sessionList_.left + 1.0f, top, sessionList_.right - 1.0f, top + kRowH);
     sessionRows_.push_back(row);
-    D2D1_RECT_F stop = RectF(row.right - 100.0f, top + 15.0f, row.right - 20.0f, top + 45.0f);
+    // 右侧对齐：结束在最右，继续在其左侧；creating 显示禁用的继续，closed 两个都不显示。
+    const D2D1_RECT_F stop =
+        RectF(row.right - 78.0f, top + 15.0f, row.right - 20.0f, top + 45.0f);
+    const D2D1_RECT_F resume =
+        RectF(row.right - 144.0f, top + 15.0f, row.right - 86.0f, top + 45.0f);
+    sessionResumeRects_.push_back(resume);
     sessionStopRects_.push_back(stop);
+    const D2D1_RECT_F visibleResume = Intersect(resume, sessionList_);
+    if (IsVisibleRect(visibleResume) && model.sessions[i].status == L"running" &&
+        model.resumeSessionId == 0) {
+      AddHit(IdForResume(model.sessions[i].id), visibleResume);
+    }
     const D2D1_RECT_F visible = Intersect(stop, sessionList_);
     if (IsVisibleRect(visible) && CanStop(model.sessions[i].status)) {
       AddHit(IdForStop(model.sessions[i].id), visible);
@@ -764,6 +840,65 @@ void Ui::LayoutStopModal(const UiModel& model) {
   AddHit("btn:modal:confirmStop", modalStopConfirm_);
 }
 
+void Ui::LayoutWalletModal(const UiModel& model) {
+  const float pw = std::min(880.0f, width_ - 40.0f);
+  const float ph = std::min(620.0f, height_ - 60.0f);
+  const float left = (width_ - pw) * 0.5f;
+  const float top = (height_ - ph) * 0.5f;
+  walletPanel_ = RectF(left, top, left + pw, top + ph);
+  modalPanel_ = walletPanel_;  // App 用它判断点击是否落在弹窗内
+
+  const float x0 = walletPanel_.left + 26.0f;
+  const float x1 = walletPanel_.right - 26.0f;
+  const float btnY = walletPanel_.bottom - 26.0f - 44.0f;
+  walletClose_ = RectF(x1 - 96.0f, btnY, x1, btnY + 44.0f);
+  walletRecharge_ =
+      RectF(walletClose_.left - 12.0f - 130.0f, btnY, walletClose_.left - 12.0f, btnY + 44.0f);
+  walletRefresh_ =
+      RectF(walletRecharge_.left - 12.0f - 92.0f, btnY, walletRecharge_.left - 12.0f, btnY + 44.0f);
+
+  walletList_ = RectF(x0, walletPanel_.top + 168.0f, x1, btnY - 16.0f);
+  const float listH = walletList_.bottom - walletList_.top;
+  walletContent_ = static_cast<float>(model.walletTx.size()) * kWalletRowH;
+  const float maxScroll = std::max(0.0f, walletContent_ - listH);
+  scrollWallet_ = std::min(std::max(0.0f, scrollWallet_), maxScroll);
+
+  walletRows_.clear();
+  for (size_t i = 0; i < model.walletTx.size(); ++i) {
+    const float rowTop =
+        walletList_.top - scrollWallet_ + static_cast<float>(i) * kWalletRowH;
+    walletRows_.push_back(RectF(x0, rowTop, x1, rowTop + kWalletRowH));
+  }
+
+  AddHit("btn:wallet:refresh", walletRefresh_);
+  // 控制面关闭演示充值时按钮不参与命中，避免“点了才报 403”。
+  if (!model.walletDemoRechargeOff) AddHit("btn:wallet:recharge", walletRecharge_);
+  AddHit("btn:wallet:close", walletClose_);
+}
+
+void Ui::LayoutRechargeModal(const UiModel& model) {
+  (void)model;
+  const float pw = std::min(460.0f, width_ - 60.0f);
+  const float ph = 316.0f;
+  const float left = (width_ - pw) * 0.5f;
+  const float top = (height_ - ph) * 0.5f;
+  rechargePanel_ = RectF(left, top, left + pw, top + ph);
+  modalPanel_ = rechargePanel_;
+
+  const float x0 = rechargePanel_.left + 26.0f;
+  const float x1 = rechargePanel_.right - 26.0f;
+  rechargeField_ = RectF(x0, top + 122.0f, x1, top + 164.0f);
+  rechargeErrorRect_ = RectF(x0, top + 198.0f, x1, top + 224.0f);
+  const float btnW = (x1 - x0 - 12.0f) * 0.5f;
+  const float btnY = rechargePanel_.bottom - 24.0f - 44.0f;
+  rechargeCancel_ = RectF(x0, btnY, x0 + btnW, btnY + 44.0f);
+  rechargeConfirm_ = RectF(x0 + btnW + 12.0f, btnY, x1, btnY + 44.0f);
+
+  AddHit("input:recharge", rechargeField_);
+  AddHit("btn:recharge:cancel", rechargeCancel_);
+  AddHit("btn:recharge:confirm", rechargeConfirm_);
+}
+
 bool Ui::Wheel(float xDip, float yDip, float delta) {
   if (tab_ == LobbyTab::Games) return WheelGames(xDip, yDip, delta);
   return WheelSessions(xDip, yDip, delta);
@@ -793,6 +928,17 @@ bool Ui::WheelSessions(float xDip, float yDip, float delta) {
   return true;
 }
 
+bool Ui::WheelWallet(float xDip, float yDip, float delta) {
+  if (!Contains(walletList_, xDip, yDip)) return false;
+  const float step = -delta / 120.0f * 60.0f;
+  const float viewH = walletList_.bottom - walletList_.top;
+  const float maxScroll = std::max(0.0f, walletContent_ - viewH);
+  const float next = std::min(std::max(0.0f, scrollWallet_ + step), maxScroll);
+  if (next == scrollWallet_) return false;
+  scrollWallet_ = next;
+  return true;
+}
+
 // ---------------- 绘制 ----------------
 
 void Ui::Paint(const UiModel& model) {
@@ -811,6 +957,12 @@ void Ui::Paint(const UiModel& model) {
     PaintQualityModal(model);
   } else if (model.modal == ModalKind::ConfirmStop) {
     PaintStopModal(model);
+  } else if (model.modal == ModalKind::Wallet) {
+    PaintWalletModal(model);
+  } else if (model.modal == ModalKind::Recharge) {
+    // 充值对话框是钱包之上的一层：先画钱包（含遮罩），再画充值面板。
+    PaintWalletModal(model);
+    PaintRechargeModal(model);
   }
   const HRESULT hr = target_->EndDraw();
   if (hr == D2DERR_RECREATE_TARGET) ReleaseTarget();
@@ -961,7 +1113,8 @@ void Ui::PaintLogin(const UiModel& model) {
     Text(model.loginInfo, loginErrorRect_, fSmall_, kMuted, DWRITE_TEXT_ALIGNMENT_LEADING,
          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
   } else {
-    Text(L"支持 http/https，默认 http://127.0.0.1:8090；配置保存在 %APPDATA%\\cg-client\\config.json",
+    // 不在提示文案里写死端口：同一个客户端可能连本机、局域网或反向代理后的控制面。
+    Text(L"支持 http/https，请填写控制面服务器地址；配置保存在 %APPDATA%\\cg-client\\config.json",
          loginErrorRect_, fTiny_, kFaint, DWRITE_TEXT_ALIGNMENT_LEADING,
          DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
   }
@@ -1013,16 +1166,18 @@ void Ui::PaintTopBar(const UiModel& model) {
   tab("btn:tab:games", tabGames_, L"游戏库", model.tab == LobbyTab::Games);
   tab("btn:tab:sessions", tabSessions_, L"我的会话", model.tab == LobbyTab::Sessions);
 
-  FillRound(balancePill_, 10.0f, kPanel);
-  StrokeRound(balancePill_, 10.0f, kBorder);
+  // 余额胶囊是钱包入口：悬停时高亮边框，提示可点击。
+  const bool walletHovered = hover_ == "btn:wallet";
+  FillRound(balancePill_, 10.0f, walletHovered ? kPanelHover : kPanel);
+  StrokeRound(balancePill_, 10.0f, walletHovered ? kAccent : kBorder);
   Text(L"余额", RectF(balancePill_.left + 14.0f, balancePill_.top, balancePill_.left + 52.0f,
                      balancePill_.bottom),
        fTiny_, kMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   Text(model.balanceKnown ? FormatMoneyW(model.balanceCents) : L"--",
        RectF(balancePill_.left + 52.0f, balancePill_.top, balancePill_.right - 14.0f,
              balancePill_.bottom),
-       fBodyBold_, model.balanceKnown ? kText : kMuted, DWRITE_TEXT_ALIGNMENT_LEADING,
-       DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+       fBodyBold_, model.balanceKnown ? (walletHovered ? kAccentLight : kText) : kMuted,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
   if (model.busy) {
     Text(model.busyText.empty() ? L"加载中…" : model.busyText, busyRect_, fSmall_, kMuted,
@@ -1125,7 +1280,7 @@ void Ui::PaintSessions(const UiModel& model) {
     const SessionRow& row = model.sessions[i];
     const D2D1_RECT_F rect = sessionRows_[i];
     if (!IsVisibleRect(Intersect(rect, sessionList_))) continue;
-    const bool hovered = hover_ == IdForStop(row.id);
+    const bool hovered = hover_ == IdForStop(row.id) || hover_ == IdForResume(row.id);
 
     Fill(rect, hovered ? kPanel2 : (i % 2 == 0 ? Rgb(0x181E29) : Rgb(0x151A23)));
     brush_->SetColor(Rgb(0xFFFFFF, 0.04f));
@@ -1166,10 +1321,16 @@ void Ui::PaintSessions(const UiModel& model) {
          RectF(cols.cost, rect.top, cols.cost + 100.0f, rect.bottom), fBody_, kText,
          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+    if ((row.status == L"running" || row.status == L"creating") &&
+        i < sessionResumeRects_.size()) {
+      // creating 还没就绪：画出来但禁用；重连请求进行中同样禁用，避免重复 ticket。
+      const bool resumeDisabled = row.status != L"running" || model.resumeSessionId != 0;
+      PaintButton(IdForResume(row.id), sessionResumeRects_[i], L"继续", false, resumeDisabled);
+    }
     if (CanStop(row.status) && i < sessionStopRects_.size()) {
       PaintButton(IdForStop(row.id), sessionStopRects_[i], L"结束", false);
-    } else {
-      Text(L"—", RectF(cols.action, rect.top, cols.action + 80.0f, rect.bottom), fSmall_, kFaint,
+    } else if (row.status != L"running") {
+      Text(L"—", RectF(cols.action, rect.top, cols.action + 124.0f, rect.bottom), fSmall_, kFaint,
            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
   }
@@ -1273,6 +1434,136 @@ void Ui::PaintStopModal(const UiModel& model) {
     Text(L"确认结束", modalStopConfirm_, fBodyBold_, Rgb(0xFFFFFF),
          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
+}
+
+void Ui::PaintWalletModal(const UiModel& model) {
+  Fill(RectF(0.0f, 0.0f, width_, height_), Rgb(0x000000, 0.62f));
+  FillRound(walletPanel_, 18.0f, kPanel);
+  StrokeRound(walletPanel_, 18.0f, Rgb(0x3D7BFF, 0.35f));
+
+  const float x0 = walletPanel_.left + 26.0f;
+  const float x1 = walletPanel_.right - 26.0f;
+  const float top = walletPanel_.top;
+
+  Text(L"我的钱包", RectF(x0, top + 22.0f, x1, top + 52.0f), fH2_, kText,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  Text(model.walletLoaded ? L"最近 50 条流水" : L"余额与流水",
+       RectF(x1 - 260.0f, top + 24.0f, x1, top + 50.0f), fSmall_, kMuted,
+       DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  Text(L"余额", RectF(x0, top + 60.0f, x0 + 44.0f, top + 98.0f), fSmall_, kMuted,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  Text(model.balanceKnown ? FormatMoneyW(model.balanceCents) : L"--",
+       RectF(x0 + 48.0f, top + 52.0f, x0 + 320.0f, top + 102.0f), fTitle_, kText,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  const std::wstring stats = L"冻结 " + FormatMoneyW(model.walletFrozenCents) + L" · 累计充值 " +
+                             FormatMoneyW(model.walletTotalRechargeCents) + L" · 累计消费 " +
+                             FormatMoneyW(model.walletTotalConsumeCents);
+  Text(stats, RectF(x0, top + 106.0f, x1, top + 128.0f), fTiny_, kMuted,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  const WalletColumns cols = ComputeWalletColumns(walletList_);
+  const float headTop = walletList_.top - 30.0f;
+  auto head = [&](const wchar_t* text, float x, float width, bool rightAlign) {
+    Text(text, RectF(x, headTop, x + width, headTop + 22.0f), fTiny_, kMuted,
+         rightAlign ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING,
+         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  };
+  head(L"类型", cols.type, 72.0f, false);
+  head(L"金额", cols.amount, 118.0f, false);
+  head(L"余额", cols.balance, 108.0f, false);
+  head(L"备注", cols.remark, cols.remarkRight - cols.remark, false);
+  // 时间列内容右对齐，表头跟随，避免表头与数值左右错位。
+  head(L"时间", cols.time, cols.timeRight - cols.time, true);
+  brush_->SetColor(Rgb(0xFFFFFF, 0.06f));
+  target_->DrawLine(D2D1::Point2F(x0, headTop + 24.0f), D2D1::Point2F(x1, headTop + 24.0f),
+                    brush_.Get(), 1.0f);
+
+  target_->PushAxisAlignedClip(walletList_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  for (size_t i = 0; i < model.walletTx.size() && i < walletRows_.size(); ++i) {
+    const WalletTx& tx = model.walletTx[i];
+    const D2D1_RECT_F rect = walletRows_[i];
+    if (!IsVisibleRect(Intersect(rect, walletList_))) continue;
+    Fill(rect, i % 2 == 0 ? Rgb(0x181E29) : Rgb(0x151A23));
+    brush_->SetColor(Rgb(0xFFFFFF, 0.04f));
+    target_->DrawLine(D2D1::Point2F(rect.left, rect.bottom - 0.5f),
+                      D2D1::Point2F(rect.right, rect.bottom - 0.5f), brush_.Get(), 1.0f);
+
+    Text(TxTypeLabel(tx.type), RectF(cols.type, rect.top, cols.type + 72.0f, rect.bottom),
+         fSmall_, kText, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    Text(TxAmountText(tx.amountCents),
+         RectF(cols.amount, rect.top, cols.amount + 118.0f, rect.bottom), fBodyBold_,
+         tx.amountCents >= 0 ? kSuccess : kDanger, DWRITE_TEXT_ALIGNMENT_LEADING,
+         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    Text(FormatMoneyW(tx.balanceAfterCents),
+         RectF(cols.balance, rect.top, cols.balance + 108.0f, rect.bottom), fSmall_, kMuted,
+         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    Text(tx.remark, RectF(cols.remark, rect.top, cols.remarkRight, rect.bottom), fSmall_, kMuted,
+         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    Text(tx.time, RectF(cols.time, rect.top, cols.timeRight, rect.bottom), fTiny_, kFaint,
+         DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+  target_->PopAxisAlignedClip();
+
+  if (model.walletTx.empty()) {
+    const bool failed = !model.walletError.empty();
+    std::wstring message;
+    if (model.walletBusy) {
+      message = L"正在加载钱包…";
+    } else if (failed) {
+      message = model.walletError;
+    } else if (!model.walletLoaded) {
+      message = L"打开钱包后自动加载余额与流水";
+    } else {
+      message = L"暂无流水记录";
+    }
+    Text(message, walletList_, fBody_, failed ? kDanger : kMuted, DWRITE_TEXT_ALIGNMENT_CENTER,
+         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
+  }
+  Scrollbar(walletList_, walletContent_, scrollWallet_);
+
+  PaintButton("btn:wallet:refresh", walletRefresh_, model.walletBusy ? L"刷新中…" : L"刷新", false,
+              model.walletBusy);
+  if (model.walletDemoRechargeOff) {
+    // 控制面关闭演示充值：不画充值按钮，改为在页脚常驻说明。
+    Text(L"演示充值已关闭",
+         RectF(x0, walletRefresh_.top, walletRefresh_.left - 16.0f, walletRefresh_.bottom),
+         fSmall_, kWarn, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else {
+    PaintButton("btn:wallet:recharge", walletRecharge_,
+                model.rechargeBusy ? L"充值中…" : L"演示充值", true, model.rechargeBusy);
+  }
+  PaintButton("btn:wallet:close", walletClose_, L"关闭", false);
+}
+
+void Ui::PaintRechargeModal(const UiModel& model) {
+  // 在钱包遮罩之上再压一层，突出当前对话框。
+  Fill(RectF(0.0f, 0.0f, width_, height_), Rgb(0x000000, 0.42f));
+  FillRound(rechargePanel_, 16.0f, kPanel2);
+  StrokeRound(rechargePanel_, 16.0f, Rgb(0x3D7BFF, 0.45f));
+
+  const float x0 = rechargePanel_.left + 26.0f;
+  const float x1 = rechargePanel_.right - 26.0f;
+  const float top = rechargePanel_.top;
+  Text(L"演示充值", RectF(x0, top + 22.0f, x1, top + 52.0f), fH2_, kText,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  Text(L"金额单位：元，单次上限 ¥10000.00", RectF(x0, top + 56.0f, x1, top + 78.0f), fSmall_,
+       kMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  Text(L"金额（元）", RectF(x0, top + 94.0f, x1, top + 114.0f), fTiny_, kMuted,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  PaintInput(model.rechargeEdit, rechargeField_,
+             model.rechargeEdit != nullptr && model.rechargeEdit->focused, model.caretVisible);
+  Text(L"充值实时到账，仅用于演示环境", RectF(x0, top + 168.0f, x1, top + 190.0f), fTiny_, kFaint,
+       DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  if (!model.rechargeError.empty()) {
+    Text(model.rechargeError, rechargeErrorRect_, fSmall_, kDanger, DWRITE_TEXT_ALIGNMENT_LEADING,
+         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true, false);
+  }
+
+  PaintButton("btn:recharge:cancel", rechargeCancel_, L"取消", false, model.rechargeBusy);
+  PaintButton("btn:recharge:confirm", rechargeConfirm_,
+              model.rechargeBusy ? L"充值中…" : L"确认充值", true, model.rechargeBusy);
 }
 
 void Ui::PaintToasts(const UiModel& model) {

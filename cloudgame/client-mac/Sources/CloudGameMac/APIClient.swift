@@ -6,6 +6,7 @@ enum APIError: LocalizedError {
     case transport(String)
     case server(code: Int, message: String)
     case unauthorized
+    case timeout
     case decoding(String)
 
     var errorDescription: String? {
@@ -18,6 +19,8 @@ enum APIError: LocalizedError {
             return message
         case .unauthorized:
             return "登录已过期，请重新登录"
+        case .timeout:
+            return "请求超时，请检查网络或控制面状态"
         case .decoding(let message):
             return message
         }
@@ -50,8 +53,14 @@ final class APIClient {
         self.token = token
     }
 
-    func request<T: Decodable>(_ method: String, _ path: String, json: [String: Any]? = nil) async throws -> T {
-        guard let payload = try await perform(method, path, json: json) else {
+    /// timeout 覆盖 URLSession 的默认 20 秒；关闭窗口/退出等路径用它限制等待时间。
+    func request<T: Decodable>(
+        _ method: String,
+        _ path: String,
+        json: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws -> T {
+        guard let payload = try await perform(method, path, json: json, timeout: timeout) else {
             throw APIError.decoding("响应缺少 data 字段")
         }
         do {
@@ -61,12 +70,22 @@ final class APIClient {
         }
     }
 
-    func requestVoid(_ method: String, _ path: String, json: [String: Any]? = nil) async throws {
-        _ = try await perform(method, path, json: json)
+    func requestVoid(
+        _ method: String,
+        _ path: String,
+        json: [String: Any]? = nil,
+        timeout: TimeInterval? = nil
+    ) async throws {
+        _ = try await perform(method, path, json: json, timeout: timeout)
     }
 
     /// 返回 data 字段的原始 JSON；没有 data（例如 stop 接口）时返回 nil。
-    private func perform(_ method: String, _ path: String, json: [String: Any]?) async throws -> Data? {
+    private func perform(
+        _ method: String,
+        _ path: String,
+        json: [String: Any]?,
+        timeout: TimeInterval?
+    ) async throws -> Data? {
         guard let url = URL(string: path, relativeTo: baseURL)?.absoluteURL else {
             throw APIError.invalidURL
         }
@@ -77,6 +96,9 @@ final class APIClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = method
+        if let timeout, timeout > 0 {
+            request.timeoutInterval = timeout
+        }
         if let token, !token.isEmpty {
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         }
@@ -94,6 +116,10 @@ final class APIClient {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            // 超时单独分类：调用方（关闭窗口/退出）要给用户明确提示，而不是“网络请求失败”。
+            if let urlError = error as? URLError, urlError.code == .timedOut {
+                throw APIError.timeout
+            }
             throw APIError.transport("网络请求失败：\(error.localizedDescription)")
         }
 

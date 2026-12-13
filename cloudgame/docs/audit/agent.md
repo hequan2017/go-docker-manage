@@ -4,6 +4,9 @@
 > 约束：只改本目录；HTTP/WS 契约只做追加（`stream-info` 增加 `host`，stats 字段不变）；
 > 未做 Windows 实编，所有语法检查基于 macOS 上的 **M120 桩**（见 §4）。
 > 验证结论分三类：**代码路径确认** / **主机侧逻辑测试** / **需 Windows 实机**。
+>
+> **后续修复（2026-12-13）**：WebRTC 音频已改用标准 `CreateAudioSource/CreateAudioTrack` + 内置 ADM，
+> 不再使用 ExternalAudioTrack sink；节点侧用 VB-Cable 把系统声路由到默认录音设备。Windows 实机仍需验证。
 
 ## 0. 结论摘要
 

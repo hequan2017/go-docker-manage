@@ -1,14 +1,16 @@
 # cg-agent（Windows 实例 agent）
 
 云游戏单实例串流的云端一半：跑在**游戏用户会话**里，采集当前桌面 → NVENC 编码 →
-（libwebrtc / 裸 UDP）发给播放端，同时把 WASAPI 回环音频与 SendInput 输入接起来。
+（libwebrtc / 裸 UDP）发给播放端。音频两套路径：WebRTC 由 libwebrtc 内置 ADM 采集
+“默认录音设备”，UDP 回退用 WASAPI 回环；输入走 SendInput。
 
 ```
 DXGI Desktop Duplication ──► NV12（显存纹理或 CPU 缓冲）──► NVENC(h264_nvenc)
                                                              │
-                   WebRTC: VideoTrack + DataChannel ◄────────┤
-                   UDP   : 16B 头 + 分片（≤1200B）  ◄────────┘
-WASAPI 回环 ──► 48kHz/2ch PCM ──► Opus（WebRTC 内置 / 本地 opus）
+                   WebRTC: VideoTrack + AudioTrack + DataChannel ◄──┤
+                   UDP   : 16B 头 + 分片（≤1200B）                  ◄──┘
+WebRTC 音频：默认录音设备（VB-Cable CABLE Output）──► 内置 ADM ──► Opus（libwebrtc）
+UDP 音频   ：WASAPI 回环 ──► 48kHz/2ch PCM ──► 本地 opus
 player 输入 ──► WS 二进制帧 / DataChannel ──► SendInput
 ```
 
@@ -34,10 +36,11 @@ player 输入 ──► WS 二进制帧 / DataChannel ──► SendInput
 | `src/transport/webrtc_encoder.*` | `webrtc::VideoEncoder` + 编码器工厂（内部 NvencCore） |
 | `src/transport/offer_sdp_check.*` | offer SDP 自检（H264 payload/fmtp/rtcp-fb、m=application；纯字符串、可在主机上测） |
 | `src/transport/d3d11_video_frame_buffer.*` | `webrtc::VideoFrameBuffer` 子类（D3D11 纹理 / CPU NV12） |
-| `src/capture/dxgi_capture.*` | 桌面复制、ACCESS_LOST 重建、CPU/GPU 两条 NV12 路径 |
+| `src/capture/dxgi_capture.*` | 桌面复制、ACCESS_LOST 重建、光标形状/位置缓存、CPU/GPU 两条 NV12 路径 |
+| `src/capture/cursor_compose.*` | 光标合成纯函数（COLOR/MONOCHROME/MASKED_COLOR + 越界裁剪，无 Win32 依赖、可在主机上测） |
 | `src/capture/frame_queue.*` | 有界帧队列（3）+ 缓冲复用 |
 | `src/encode/nvenc_core.*` | h264_nvenc 封装：CBR/无 B 帧/GOP/preset p1/tune ull |
-| `src/audio/wasapi_loopback.*` | 默认渲染设备回环，swresample 统一到 48kHz/2ch/S16 |
+| `src/audio/wasapi_loopback.*` | 默认渲染设备回环，swresample 统一到 48kHz/2ch/S16（仅 UDP 回退） |
 | `src/audio/opus_encoder.*` | 20ms 帧、64kbps Opus（UDP 回退用） |
 | `src/input/input_injector.*` | SendInput：扫描码键盘、绝对坐标鼠标、滚轮、防粘键 |
 | `src/metrics/metrics.*` | 1 秒窗口统计，组 `{"type":"stats","side":"agent",...}` |
@@ -120,6 +123,53 @@ curl -s -X POST http://127.0.0.1:8443/api/token \
 预期日志：`信令已连接` → `已发送 hello` → `收到 ready` → `传输已就绪: webrtc` →
 `本地 offer 已生成` → `收到 answer` → `ICE: connected` → `媒体管线已启动`。
 
+### 节点音频路由（WebRTC MVP）
+
+WebRTC 模式下 agent **不再自己抓 WASAPI 回环**：`webrtc_transport` 用
+`CreateAudioSource(cricket::AudioOptions())` + `CreateAudioTrack` 建轨，
+libwebrtc 内置的 `AudioDeviceModule` 直接采集系统“默认录音设备”，Opus 编码在 WebRTC 内部完成。
+Windows 版 ADM 用的是**默认通信设备**（Default Communication Device），所以节点要做一次路由：
+
+1. 安装 [VB-CABLE](https://vb-audio.com/Cable/)（免费虚拟声卡，装完重启生效）。
+2. 把游戏/桌面的播放输出设为 **CABLE Input**（VB-Audio Virtual Cable）：
+   - 单个游戏可用 Windows 11「设置 → 系统 → 声音 → 音量合成器」按应用指定输出；
+   - 整机则把 CABLE Input 设为默认播放设备。
+3. 控制面板「声音 → 录制」把 **CABLE Output** 设为**默认设备**和**默认通信设备**
+   （Windows 11：设置 → 系统 → 声音 → 输入；再进「更多声音设置」设“默认通信设备”）。
+4. 起 agent（WebRTC 模式），播放端应有声音；agent 日志出现
+   `WebRTC 音频：内置 ADM 采集“默认录音设备”`。
+
+> 这是当前 **MVP 方案**：不改自定义 `AudioDeviceModule`、不引新依赖，靠系统设备路由把
+> 游戏声音送进 WebRTC。后续优化是自定义 ADM（在 `AudioTransport::RecordedDataIsAvailable`
+> 注入 PCM），届时可按应用采集，不再依赖节点改默认设备。
+> 注意这是**节点级**配置：一台机器跑多个实例时它们共享同一路混音；要按实例隔离，
+> 需要自定义 ADM 或每个实例一块虚拟声卡。
+>
+> UDP 回退不受影响：`--transport udp` 仍用 WASAPI 回环采集默认**渲染**设备 + 本地 Opus。
+
+`--no-audio`：不创建音频轨，offer 里没有 `m=audio`，`stream-info.audio` 为 `null`。
+
+### 光标合成
+
+Desktop Duplication 的桌面纹理本身不含系统硬件光标（光标是合成器单独画的 overlay），
+所以桌面、启动器、资源管理器这类不自己画光标的场景，串流里会“没有鼠标”。agent 默认在
+CPU 路径把 `DXGI_OUTDUPL_FRAME_INFO.PointerPosition/PointerShape` 合成进 BGRA（转 NV12 之前）：
+
+- 支持 `COLOR`（32bpp BGRA + alpha 混合）、`MONOCHROME`（1bpp AND/XOR 掩码）、
+  `MASKED_COLOR`（alpha 当 AND 掩码、RGB 做 XOR）三种形状；
+- 位置是相对输出左上角的“光标左上角”坐标（不是热点坐标），负坐标/贴边时按屏幕边界裁剪；
+- `PointerPosition.Visible=false`（锁屏、触摸/平板模式等）时不画；
+- `--no-cursor` 关闭（默认开启）。
+
+限制：
+
+- **GPU 零拷贝路径（`--zero-copy`）暂不合成**：光标要在 `VideoProcessorBlt` 之前混进 BGRA，
+  需要额外的光标纹理/着色器，本轮没做；启动时打一次 WARN。要光标就用 `--no-zero-copy`。
+- **独占全屏**：Desktop Duplication 根本采不到画面（黑屏），光标自然也没有；游戏改无边框窗口。
+- **游戏自绘光标**（软件光标，游戏/引擎自己画进桌面）：本来就在采集画面里，不受影响；
+  agent 只负责系统硬件光标，不会重复绘制。
+- 只有鼠标移动、桌面画面没变化时 DXGI 也会返回一帧，agent 照常合成并编码，光标位置不会滞后。
+
 ### 裸 UDP（bring-up 回退）
 
 ```powershell
@@ -132,8 +182,9 @@ curl -s -X POST http://127.0.0.1:8443/api/token \
 ### 常用参数
 
 ```
---no-audio      只出画面（无声卡的无头机器必用）
+--no-audio      只出画面（不建音频轨，不进入采集，stream-info.audio=null）
 --no-input      只出画面，不注入键鼠
+--no-cursor     不合成鼠标光标（默认合成；GPU 零拷贝路径本来就不合成，见「光标合成」）
 --fps-limit 30  采集/入队限到 30fps（GPU 吃紧时降档；编码参数仍是 --fps）
 --zero-copy     D3D11 NV12 纹理直送（需 transport=webrtc；-DCG_ZERO_COPY=ON 只是把默认值设为开）
 --log-level debug
@@ -145,7 +196,8 @@ curl -s -X POST http://127.0.0.1:8443/api/token \
 WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止媒体、SendInput
 采集线程                     DXGI Acquire → NV12 → 有界队列(3)
 发送线程                     出队 → ITransport::PushFrame（UDP 编码+分片 / WebRTC 推 VideoFrame）
-音频线程                     WASAPI 回环 → swr 48k/2ch/S16 → PushAudio（20ms 分帧在 transport 内）
+音频线程（仅 UDP）           WASAPI 回环 → swr 48k/2ch/S16 → PushAudio（20ms 分帧在 transport 内）
+                            WebRTC 模式不启该线程：音频由内置 ADM 采集默认录音设备
 统计线程                     每 1s 发 stats，每 3s 发 ping，每 5s 记录 player 指标
 ```
 
@@ -189,7 +241,9 @@ WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止�
 - [ ] `--no-audio` / `--no-input` 正常
 - [ ] 拔网线/关 player：agent 在 1 个 WS 超时周期内退出，日志有明确原因
 - [ ] 锁屏 → 解锁：日志出现 `桌面复制失效…重建` 并恢复出图
-- [ ] 切换默认音频设备：日志出现 `默认音频设备发生变化，重建回环采集`，声音恢复
+- [ ] 桌面/启动器场景能看到鼠标（含半透明/单色光标、贴边裁剪）；`--no-cursor` 后鼠标消失
+- [ ] UDP 模式切换默认音频设备：日志出现 `默认音频设备发生变化，重建回环采集`，声音恢复
+- [ ] WebRTC 模式：按「节点音频路由」接 VB-Cable 后有声音；断开 CABLE Output 后静音但不崩
 
 ## 故障排查
 
@@ -198,12 +252,14 @@ WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止�
 | `找不到 h264_nvenc 编码器` | FFmpeg 不是带 NVENC 的构建，或 PATH 里 DLL 与头文件版本不一致 |
 | `打开 h264_nvenc 失败` | 驱动过旧、无 NVIDIA GPU、无显示器会话、编码会话被占满（消费卡历史上限 2–3 路） |
 | `AcquireNextFrame 失败` / 黑屏 | 独占全屏游戏采不到，改无边框窗口；无头机器要插假负载/虚拟显示器 |
+| 桌面/启动器看不到鼠标 | 确认没加 `--no-cursor`；若用了 `--zero-copy`，GPU 路径不合成（启动日志有 WARN），改 `--no-zero-copy`；游戏自绘光标不受影响 |
 | `桌面格式不支持: R16G16B16A16_FLOAT(HDR)` | 关闭 Windows HDR / 10bit 输出 |
 | `桌面复制失效`反复出现 | 锁屏、UAC 安全桌面、分辨率切换；处理完后自动重建 |
 | `D3D11 视频设备不可用` | 驱动不支持 VideoProcessor，自动回退 CPU 颜色转换（日志会提示） |
 | `没有默认音频渲染设备` | 无头机器无声卡：加虚拟声卡或 `--no-audio` |
 | `ICE: failed` | UDP 未放行/防火墙；局域网可先只配 host candidate（`iceServers: []`） |
-| `WebRTC 尚未注册音频 sink` | `AudioRtpSender` 未接管外部音轨（见已知限制）；先确认 `sink_count` 与音频包计数 |
+| WebRTC 会话没声音 | 没做「节点音频路由」：确认游戏输出到 `CABLE Input`、`CABLE Output` 是默认通信录音设备；看日志 `WebRTC 音频：内置 ADM 采集…`。`--no-audio` 时本来无声 |
+| UDP 模式没声音 | 默认渲染设备无音频（无头机器/系统静音）；看 `没有默认音频渲染设备` 与 Opus 初始化日志 |
 | 键鼠无效 | 游戏以管理员运行而 agent 不是；反作弊拦截 SendInput（输入层需可替换） |
 
 日志位置：`%LOCALAPPDATA%\cg-agent\agent.log`（超过 16MB 轮转为 `agent.log.1`），
@@ -217,8 +273,13 @@ WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止�
   真正的零拷贝要接 **NVENC SDK + CUDA-D3D11 互操作**（`cuGraphicsD3D11RegisterResource`），
   见 `docs/vrtc-design.md` §2b。回读路径约 1–2ms/1080p 帧，已记入 `captureMs`。
 - NV12 纹理环形缓冲为 4 帧，未做显存池引用计数；若编码排队超过 4 帧，可能出现画面撕裂。
-- WebRTC 音频走自定义 `AudioTrack` + `AddSink`，依赖 `AudioRtpSender` 把自身注册为 sink；
-  若某 milestone 改为从 ADM 拉流，需要改成自定义 `AudioDeviceModule`（已在日志里做检测提示）。
+- WebRTC 音频是 **MVP 路由方案**：内置 ADM 采集系统默认通信录音设备，节点必须装 VB-Cable
+  并把游戏输出接到 `CABLE Input`（见「节点音频路由」）。多实例共享一路混音；按实例隔离
+  需要自定义 `AudioDeviceModule`（后续优化）。
+- WebRTC 内置 ADM 默认开启 AEC/NS/AGC（按麦克风场景设计），虚拟声卡里的游戏音可能被降噪/
+  自动增益影响；MVP 沿用默认 `AudioOptions`，若音质异常可后续在 `CreateAudioSource` 里关闭。
+- WebRTC 模式 `stats.audioKbps` 恒为 0：取不到 Opus 编码后字节数，宁缺勿错
+  （不再用 PCM 字节数冒充码率）。
 - 自适应只留接口：`SetTargetBitrate/SetTargetFps` + 档位表 + `AdaptiveController`；
   带宽估计（transport-cc）与 `RtpSender::SetParameters` 联动还没接。
 - FFmpeg 的 `h264_nvenc` 不支持运行中改码率，`SetRates` 实际是“标记重建 + 下一帧重开”；
@@ -227,7 +288,8 @@ WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止�
 
 **采集 / 输入 / 音频**
 
-- 光标没有合成进画面（`TODO: DXGI_OUTDUPL_FRAME_INFO.PointerPosition`）；需要的话补纹理/形状绘制。
+- 光标：CPU 路径已合成（三种形状 + 边缘裁剪，见「光标合成」）；GPU 零拷贝路径不合成，
+  启动会 WARN 一次，要光标就 `--no-zero-copy`。独占全屏采不到画面时光标同样没有。
 - 独占全屏采集不到（Desktop Duplication 固有限制），必须无边框窗口。
 - 手柄输入未实现（`InputType::kGamepad` 直接忽略），计划走 ViGEmBus 虚拟手柄。
 - WASAPI 回环静音时不出包，player 侧会听到空档；后续按需补静音帧与时钟跟随。

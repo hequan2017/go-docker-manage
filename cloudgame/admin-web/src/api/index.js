@@ -76,14 +76,16 @@ export const adminApi = {
   // 总览：在线会话、今日会话、今日收入、用户数、在线节点、平均时长
   stats: () => http.get('/admin/stats'),
 
-  // 游戏库
-  games: () => http.get('/admin/games'),
+  // 列表接口统一支持可选分页参数 { page, pageSize }：
+  // 传 page 时返回 { items, total, page, pageSize }；不传 page 时保持旧数组形状，
+  // 供总览、下拉选项等仍需要全量的调用方继续使用。
+  games: (params = {}, options = {}) => http.get('/admin/games', { params, ...options }),
   createGame: (payload) => http.post('/admin/games', payload),
   updateGame: (gameId, payload) => http.put('/admin/games/' + enc(gameId), payload),
   deleteGame: (gameId) => http.delete('/admin/games/' + enc(gameId)),
 
   // 节点
-  nodes: () => http.get('/admin/nodes'),
+  nodes: (params = {}, options = {}) => http.get('/admin/nodes', { params, ...options }),
   createNode: (payload) => http.post('/admin/nodes', payload),
   updateNode: (nodeId, payload) => http.put('/admin/nodes/' + enc(nodeId), payload),
   deleteNode: (nodeId) => http.delete('/admin/nodes/' + enc(nodeId)),
@@ -114,24 +116,30 @@ export const adminApi = {
   deployTask: (taskId) => http.get('/admin/deploy-tasks/' + enc(taskId)),
 
   // 会话
-  // 会话列表默认只返回最近 50 条，这里显式取上限 200 条，便于状态统计
-  sessions: (status, options = {}) =>
-    http.get('/admin/sessions', {
-      params: { limit: 200, ...(status ? { status } : {}) },
+  // 兼容旧的 sessions(status, options) 调用写法；推荐传 { page, pageSize, status, keyword }。
+  sessions: (params = {}, options = {}) => {
+    if (typeof params === 'string') params = params ? { status: params } : {}
+    return http.get('/admin/sessions', {
+      params,
       ...options,
-    }),
+    })
+  },
   killSession: (sessionId) => http.post('/admin/sessions/' + enc(sessionId) + '/kill'),
   agentCommand: (sessionId) =>
     http.get('/admin/sessions/' + enc(sessionId) + '/agent-command'),
 
   // 用户
-  users: () => http.get('/admin/users'),
+  users: (params = {}, options = {}) => http.get('/admin/users', { params, ...options }),
   updateUser: (userId, payload) => http.put('/admin/users/' + enc(userId), payload),
   adjustWallet: (userId, payload) =>
     http.post('/admin/users/' + enc(userId) + '/wallet', payload),
 
   // 计费流水（会话扣费）
-  orders: (limit = 100) => http.get('/admin/orders', { params: { limit } }),
+  // 兼容旧的 orders(limit) 调用写法；推荐传 { page, pageSize, keyword }。
+  orders: (params = {}, options = {}) => {
+    if (typeof params === 'number') params = { limit: params }
+    return http.get('/admin/orders', { params, ...options })
+  },
 }
 
 export default http

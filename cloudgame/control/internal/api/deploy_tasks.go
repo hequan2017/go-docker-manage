@@ -122,8 +122,14 @@ func (s *Server) loadDeployTask(id int64) (*store.DeployTask, error) {
 	return &task, nil
 }
 
-// handleAdminListDeployTasks 部署任务列表，支持 status / nodeId 过滤与 limit 截断。
+// handleAdminListDeployTasks 部署任务列表，支持 status / nodeId 过滤。
+// 带 page 时返回 {items,total,page,pageSize}；不带 page 时沿用 limit（默认 50，上限 200）的旧数组响应。
 func (s *Server) handleAdminListDeployTasks(w http.ResponseWriter, r *http.Request) {
+	pg, err := parsePagination(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
 	q := s.db.Model(&store.DeployTask{})
 	if status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status"))); status != "" {
 		if !validDeployStatus(status) {
@@ -141,12 +147,17 @@ func (s *Server) handleAdminListDeployTasks(w http.ResponseWriter, r *http.Reque
 		q = q.Where("node_id = ?", nodeID)
 	}
 	limit := queryInt(r, "limit", 50, 200)
-	var list []store.DeployTask
-	if err := q.Order("id DESC").Limit(limit).Find(&list).Error; err != nil {
+	list, total, err := pageQuery[store.DeployTask](q, "id DESC", pg, limit)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, deployTaskViews(list))
+	views := deployTaskViews(list)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // handleAdminCreateDeployTask 创建 pending 部署任务；同一节点只允许 1 个未完成任务。

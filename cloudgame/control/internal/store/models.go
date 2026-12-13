@@ -144,10 +144,13 @@ type Node struct {
 	Name string `gorm:"uniqueIndex;size:64;not null" json:"name"`
 	// AgentKey node-agent 的节点标识（对应其配置 NodeID，如 node-1）；心跳接口按它定位节点。
 	// 允许为空；非空时的唯一性由管理端 handler 校验（SQLite 唯一索引无法容纳多个空串）。
-	AgentKey  string `gorm:"column:agent_key;size:64;index" json:"agentKey"`
-	Region    string `gorm:"size:32;index" json:"region"`
-	Host      string `gorm:"size:128" json:"host"`
-	AgentPort int    `gorm:"not null;default:0" json:"agentPort"`
+	AgentKey string `gorm:"column:agent_key;size:64;index" json:"agentKey"`
+	// AgentTokenHash 节点独立令牌的 SHA-256（hex，64 字符），只存哈希、不存明文。
+	// 管理端只写不读：写入用 agentToken，读取只暴露 hasAgentToken。
+	AgentTokenHash string `gorm:"column:agent_token_hash;size:64;index" json:"-"`
+	Region         string `gorm:"size:32;index" json:"region"`
+	Host           string `gorm:"size:128" json:"host"`
+	AgentPort      int    `gorm:"not null;default:0" json:"agentPort"`
 	// AgentURL 节点 node-agent 的 HTTP 地址，例如 http://10.0.0.8:9100；
 	// 为空表示该节点未接入虚拟机池，创建会话时保持旧行为。
 	AgentURL string `gorm:"column:agent_url;size:255" json:"agentUrl"`

@@ -71,9 +71,16 @@ LaunchTimeoutSeconds: 15
 
 # 控制面心跳：ControlURL 为空则关闭上报，失败只记日志。
 # 接入控制面后取消注释并改成实际地址，例如 http://10.0.0.5:8090。
+# Token 是该节点的独立令牌（每台节点不同，例如 openssl rand -hex 32），
+# 在管理后台创建/编辑节点时填入同一个值（只保存 SHA-256）。
 ControlURL: ""
-Token: "dev-node-token"   # 控制面心跳 Bearer；与 control NodeAgent.Token 一致
-# 入站管理接口共享令牌；非空时 /api/* 需要 Authorization: Bearer <token>。
+Token: "dev-node-token"   # 仅开发默认值；生产每台节点必须换成不同的随机令牌
+# 部署任务轮询：ControlURL/Token 非空且 TaskEnabled=true 时，每 TaskPollSeconds 领取一次
+# reset/reinstall/update 任务；领取失败按 5s→30s 退避。ControlURL 为空时自动关闭。
+TaskEnabled: true
+TaskPollSeconds: 5
+# 入站管理接口共享令牌：控制面主动调用本节点 /api/* 时携带（control 的 NodeAgent.Token /
+# CG_NODE_TOKEN）。它不同于上面的节点令牌，不要混用。
 APIToken: "dev-node-token"
 HeartbeatSeconds: 10
 

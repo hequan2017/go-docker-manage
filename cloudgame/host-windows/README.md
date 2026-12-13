@@ -9,6 +9,8 @@
 ```
 preflight.ps1 ──> configure-host.ps1 ──> 装游戏/装 agent ──> validate.ps1
                                        └──> gpu-p/New-GameVm.ps1（多开时，每台 VM 重复后三步）
+
+母盘：gpu-p/New-GoldenVm.ps1 ──> 装 Windows/驱动/agent ──> sysprep ──> gpu-p/Export-GoldenImage.ps1（只读 L0/L1）
 ```
 
 协议与串流实现见 [../docs/protocol.md](../docs/protocol.md)、[../README.md](../README.md)；
@@ -23,6 +25,8 @@ preflight.ps1 ──> configure-host.ps1 ──> 装游戏/装 agent ──> val
 | `validate.ps1` | 交付验收，输出 JSON 报告 + 人读表格 | 否（VM 检查需提权） | 否 | 0/1 |
 | `gpu-p/New-GameVm.ps1` | 建 GPU-P 分区 VM，或 Server DDA 独占 VM；复制宿主机 NVIDIA 驱动 | 是 | 是（建 VM、挂载 VHDX、DDA 卸载宿主 GPU） | 异常用 throw |
 | `gpu-p/Remove-GameVm.ps1` | 删 VM：先关机再摘 GPU 分区/DDA 设备，默认保留 VHDX | 是 | 是（删除） | 0/1 |
+| `gpu-p/New-GoldenVm.ps1` | 建黄金镜像模板 VM：Gen2、固定内存、可选 GPU-P、ISO 虚拟光驱、空白系统盘（**不自动装系统**） | 是 | 是（建 VM） | 异常用 throw |
+| `gpu-p/Export-GoldenImage.ps1` | 导出只读 L0（复制 + 只读 + SHA-256 + `meta.json`），可选 `-CreateGameLayer` 建 L1 | 是 | 是（复制/覆盖镜像、停 VM、建差分盘） | 异常用 throw |
 | `netem/README.md` | Windows 弱网模拟方案（clumsy 预设、测试矩阵） | — | — | — |
 | `gpu-p/README.md` | GPU-P / DDA 原理、驱动版本要求、客户机清单 | — | — | — |
 
@@ -133,7 +137,29 @@ Get-VMHostAssignableDevice
 powershell -ExecutionPolicy Bypass -File .\gpu-p\New-GameVm.ps1 -VMName CG-DDA-01 -AssignmentMode Dda -DdaLocationPath 'PCIROOT(0)#PCI(0100)#PCI(0000)' -Confirm
 ```
 
-### 步骤 7：弱网验证
+### 步骤 7：制作黄金镜像（母盘）
+
+```powershell
+# 1) 建模板 VM：只挂 ISO，不自动装系统（-StartAfterCreate 直接进安装界面）
+powershell -ExecutionPolicy Bypass -File .\gpu-p\New-GoldenVm.ps1 -VMName CG-GOLDEN-01 -ISO 'D:\ISO\Win11_23H2.iso' -StartAfterCreate
+
+# 2) 装完 Windows、打齐补丁、关机；复制宿主机 NVIDIA 驱动
+powershell -ExecutionPolicy Bypass -File .\gpu-p\New-GameVm.ps1 -VMName CG-GOLDEN-01 -DriverCopyOnly
+
+# 3) 客户机内：装运行库/游戏平台/agent，先自检再 sysprep（sysprep 会关机）
+.\prepare-golden.ps1 -CheckOnly
+.\prepare-golden.ps1 -Sysprep -Confirm
+
+# 4) 宿主机：导出只读 L0（可选同时建空 L1）
+powershell -ExecutionPolicy Bypass -File .\gpu-p\Export-GoldenImage.ps1 -VMName CG-GOLDEN-01 -ImageID win11-base -CreateGameLayer default
+```
+
+产物是 `C:\cg\images\win11-base\system.vhdx`（只读）+ `meta.json`（版本/驱动/hash）；
+L1 在 `games\default.vhdx`，装游戏要挂到构建 VM 里做（见
+[../docs/pc-farm.md](../docs/pc-farm.md) 第 3 节）。最后把 node-agent 的 `ImageID/GameID` 指过去、
+设 `AutoCreateGameDisk: false`，重启 agent 或 `POST /api/pool/replenish`。
+
+### 步骤 8：弱网验证
 
 见 [netem/README.md](netem/README.md)：clumsy 预设覆盖 30/60/100ms RTT 与 1%/3%/5% 丢包、
 10ms 抖动、20Mbps 限速，配合 agent/player 的 `stats` 字段验证丢包与关键帧恢复。
@@ -195,6 +221,40 @@ powershell -ExecutionPolicy Bypass -File .\gpu-p\New-GameVm.ps1 -VMName CG-DDA-0
 | `-StartAfterCreate` | 关 | 建完立即启动 |
 | `-Confirm` | 关 | 确认破坏性操作（重建 VM、停 VM、DDA 卸载宿主 GPU） |
 
+
+### gpu-p/New-GoldenVm.ps1
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-VMName` | 必填 | 模板虚拟机名称（字母/数字/点/下划线/连字符） |
+| `-ISO` | 必填 | Windows 安装 ISO，只挂虚拟光驱，不自动安装 |
+| `-VhdPath` | `<VmRoot>\<VMName>\Virtual Hard Disks\<VMName>-system.vhdx` | 系统盘 |
+| `-VhdSizeGB` | 80 | 空白 VHDX 大小（≥40） |
+| `-MemoryGB` | 16 | 固定内存（≥8） |
+| `-CPUs` | 8 | vCPU（别名 `-ProcessorCount`） |
+| `-SwitchName` | Default Switch | 虚拟交换机（需已存在） |
+| `-GpuIndex` | 0 | 第几张可分区 GPU |
+| `-SkipGpuPartition` | 关 | 不挂 GPU-P（纯 CPU 镜像） |
+| `-VmRoot` | `%ProgramData%\CloudGame\Hyper-V` | VM 与磁盘根目录 |
+| `-RecreateVhd` | 关 | 删除已存在系统盘后重建（必须 `-Confirm`） |
+| `-StartAfterCreate` | 关 | 建完立即启动装系统 |
+| `-Confirm` | 关 | 确认破坏性操作（重建 VM、删除系统盘） |
+
+### gpu-p/Export-GoldenImage.ps1
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-VMName` | 必填 | 模板虚拟机名称 |
+| `-ImageID` | 必填 | 镜像目录名，须与 node-agent 的 `ImageID` 一致 |
+| `-ImagesRoot` | `C:\cg\images` | 镜像根目录 |
+| `-Version` | 当天 `yyyy.MM.dd` | 写入 `meta.json` 的版本号 |
+| `-DriverVersion` | 宿主机 `nvidia-smi` | NVIDIA 驱动版本（可覆盖） |
+| `-SourceVhdPath` | VM 第一块硬盘 | 系统盘路径 |
+| `-CreateGameLayer` | 空 | GameID；建 `games\<GameID>.vhdx` L1 差分盘 |
+| `-SkipPrecheck` | 关 | 跳过只读挂载预检 |
+| `-VerifyCopy` | 关 | 比对源盘/目标盘 SHA-256 |
+| `-Confirm` | 关 | 确认破坏性操作（停 VM、覆盖 L0/L1） |
+
 ## 5. 验收标准
 
 | 档位 | 分辨率/刷新率 | 目标码率 | 网卡下限 | 备注 |
@@ -229,7 +289,9 @@ powershell -ExecutionPolicy Bypass -File .\gpu-p\New-GameVm.ps1 -VMName CG-DDA-0
 8. **QoS 打标**：只在本机出方向生效，交换机/路由器需信任 DSCP 并按队列调度；
    公网通常会被清零，只有专线/自建边缘链路才有意义。
 9. **显示相关项不可脚本化**：HDR、动态刷新率、部分刷新率切换必须手工在「设置 / NVIDIA 控制面板」完成。
-10. **Windows 授权**：客户端 Windows 不允许商业多用户托管；RDS 需要 RDS CAL；
+10. **覆盖 L0 会断掉 L1**：`Export-GoldenImage.ps1` 覆盖 `system.vhdx` 后，引用它的 L1 差分链全部失效，
+    必须重建 L1；在线镜像换版本应当换 `ImageID`/目录，而不是原地覆盖。
+11. **Windows 授权**：客户端 Windows 不允许商业多用户托管；RDS 需要 RDS CAL；
     GPU-P VM 里的 Windows 也要单独授权。正式多开用 Windows Server + RDS 或 GPU-P VM，
     并确认 NVIDIA 对消费级卡的商用限制。
 

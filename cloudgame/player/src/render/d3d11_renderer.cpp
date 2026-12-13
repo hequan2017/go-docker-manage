@@ -64,6 +64,16 @@ void ReleaseAndNull(T** object) {
   }
 }
 
+// 设备重建：连续失败达到上限后不再重试，由 App 提示并退出（避免无限重建死循环）。
+constexpr int kMaxDeviceRecoveryAttempts = 2;
+// Present 连续失败（非设备丢失错误）上限：达到后按设备失效处理，允许 App 重建或退出。
+constexpr int kPresentFailureLimit = 60;
+
+bool IsDeviceLostHresult(HRESULT hr) {
+  return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+         hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
 }  // namespace
 
 D3D11Renderer::D3D11Renderer() = default;
@@ -75,6 +85,9 @@ bool D3D11Renderer::Init(HWND hwnd, int width, int height, std::string* error) {
   width_ = std::max(width, 1);
   height_ = std::max(height, 1);
   device_lost_ = false;
+  recovery_attempts_ = 0;
+  present_failures_ = 0;
+  adapter_name_.clear();
 
   if (!CreateDevice(error)) return false;
   if (!CreateSwapChain(error)) return false;
@@ -127,6 +140,8 @@ bool D3D11Renderer::CreateDevice(std::string* error) {
 }
 
 bool D3D11Renderer::CreateSwapChain(std::string* error) {
+  // 重建时按新工厂的能力重新判断，避免沿用上一次的 tearing 结论而带上不支持的标志。
+  tearing_supported_ = false;
   IDXGIDevice* dxgi_device = nullptr;
   HRESULT hr = device_->QueryInterface(IID_PPV_ARGS(&dxgi_device));
   if (FAILED(hr)) {
@@ -287,26 +302,91 @@ bool D3D11Renderer::CreatePipeline(std::string* error) {
 }
 
 bool D3D11Renderer::Resize(int width, int height, std::string* error) {
-  if (swapchain_ == nullptr) return false;
   width = std::max(width, 1);
   height = std::max(height, 1);
-  if (width == width_ && height == height_) return true;
+  // 设备已标记丢失：等 App 调 RecoverFromDeviceLost 整体重建，不要在失效设备上反复 Resize。
+  if (device_lost_) {
+    if (error != nullptr) *error = "D3D11 设备已丢失，等待重建";
+    return false;
+  }
+  if (swapchain_ == nullptr) {
+    // 上一次降级/重建已释放交换链：设备仍可用时整体重建，而不是永久黑屏（render_target_ 为空）。
+    if (RebuildSwapChain(width, height, error)) return true;
+    MarkDeviceLost(0, "交换链已释放且重建失败");
+    return false;
+  }
+  // 尺寸没变但后备缓冲视图缺失（上次 Resize 降级失败）时不能直接返回成功，否则永久黑屏。
+  if (render_target_ != nullptr && width == width_ && height == height_) return true;
 
   if (context_ != nullptr) context_->OMSetRenderTargets(0, nullptr, nullptr);
   ReleaseBackbufferViews();
 
   const UINT flags = tearing_supported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
-  const HRESULT hr = swapchain_->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height),
-                                               DXGI_FORMAT_B8G8R8A8_UNORM, flags);
-  if (FAILED(hr)) {
-    if (error != nullptr) *error = "ResizeBuffers 失败，HRESULT=" + std::to_string(hr);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) device_lost_ = true;
+  HRESULT hr = swapchain_->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height),
+                                         DXGI_FORMAT_B8G8R8A8_UNORM, flags);
+  if (FAILED(hr) && flags != 0) {
+    // 降级 1：部分驱动/远程桌面在 ALLOW_TEARING 与当前交换链状态不匹配时拒绝 ResizeBuffers。
+    // 去掉 tearing 标志重试，成功后按“不支持 tearing”处理，Present 也不再带该标志。
+    hr = swapchain_->ResizeBuffers(2, static_cast<UINT>(width), static_cast<UINT>(height),
+                                   DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+    if (SUCCEEDED(hr)) {
+      tearing_supported_ = false;
+      CG_LOG_WARN("ResizeBuffers(ALLOW_TEARING) 失败，关闭 tearing 后重试成功");
+    }
+  }
+
+  if (SUCCEEDED(hr)) {
+    width_ = width;
+    height_ = height;
+    if (CreateBackbufferViews(error)) {
+      present_failures_ = 0;
+      return true;
+    }
+  }
+
+  if (IsDeviceLostHresult(hr)) {
+    MarkDeviceLost(static_cast<long>(hr), "ResizeBuffers");
+    if (error != nullptr) {
+      *error = "ResizeBuffers 失败（设备丢失），HRESULT=" + std::to_string(hr);
+    }
     return false;
   }
 
-  width_ = width;
-  height_ = height;
-  return CreateBackbufferViews(error);
+  // 降级 2：后备缓冲已释放，直接放弃会让 DrawVideo 一直返回 false（黑屏但进程继续跑）。
+  // 释放后整体重建交换链；仍失败则标记设备失效，由 App 走“重建或退出”的恢复路径。
+  // ResizeBuffers 成功但 RTV 创建失败时 hr 仍是 S_OK，这里统一按“无 HRESULT”记录。
+  const long failure_hr = SUCCEEDED(hr) ? 0 : static_cast<long>(hr);
+  if (failure_hr != 0) {
+    CG_LOG_WARN("ResizeBuffers 失败（HRESULT=0x%08lX），降级为整体重建交换链",
+                static_cast<unsigned long>(failure_hr));
+  } else {
+    CG_LOG_WARN("后备缓冲视图创建失败，降级为整体重建交换链");
+  }
+  if (RebuildSwapChain(width, height, error)) return true;
+  MarkDeviceLost(failure_hr, "重建交换链失败");
+  if (error != nullptr) {
+    *error = failure_hr != 0 ? ("重建交换链失败，HRESULT=" + std::to_string(failure_hr))
+                             : "重建交换链失败";
+  }
+  return false;
+}
+
+bool D3D11Renderer::RebuildSwapChain(int width, int height, std::string* error) {
+  if (device_ == nullptr) {
+    if (error != nullptr) *error = "D3D11 设备为空，无法重建交换链";
+    return false;
+  }
+  ReleaseBackbufferViews();
+  ReleaseAndNull(&swapchain_);
+  width_ = std::max(width, 1);
+  height_ = std::max(height, 1);
+  if (!CreateSwapChain(error)) return false;
+  if (!CreateBackbufferViews(error)) {
+    ReleaseAndNull(&swapchain_);
+    return false;
+  }
+  present_failures_ = 0;
+  return true;
 }
 
 bool D3D11Renderer::CreateVideoTextures(int width, int height, std::string* error) {
@@ -370,7 +450,14 @@ bool D3D11Renderer::DrawVideo(const uint8_t* nv12, int width, int height, std::s
   }
 
   if (texture_y_ == nullptr || width != video_width_ || height != video_height_) {
-    if (!CreateVideoTextures(width, height, error)) return false;
+    if (!CreateVideoTextures(width, height, error)) {
+      // 创建纹理失败可能是设备已丢失：用 GetDeviceRemovedReason 区分，交给 App 重建/退出。
+      if (device_ != nullptr) {
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        if (FAILED(reason)) MarkDeviceLost(static_cast<long>(reason), "创建视频纹理");
+      }
+      return false;
+    }
   }
 
   const size_t y_size = static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -378,6 +465,7 @@ bool D3D11Renderer::DrawVideo(const uint8_t* nv12, int width, int height, std::s
   D3D11_MAPPED_SUBRESOURCE mapped{};
   HRESULT hr = context_->Map(texture_y_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
   if (FAILED(hr)) {
+    if (IsDeviceLostHresult(hr)) MarkDeviceLost(static_cast<long>(hr), "Map Y 平面");
     if (error != nullptr) *error = "Map Y 平面纹理失败，HRESULT=" + std::to_string(hr);
     return false;
   }
@@ -390,6 +478,7 @@ bool D3D11Renderer::DrawVideo(const uint8_t* nv12, int width, int height, std::s
 
   hr = context_->Map(texture_uv_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
   if (FAILED(hr)) {
+    if (IsDeviceLostHresult(hr)) MarkDeviceLost(static_cast<long>(hr), "Map UV 平面");
     if (error != nullptr) *error = "Map UV 平面纹理失败，HRESULT=" + std::to_string(hr);
     return false;
   }
@@ -451,17 +540,88 @@ void D3D11Renderer::ClearBlack() {
 }
 
 bool D3D11Renderer::Present() {
-  if (swapchain_ == nullptr) return false;
+  if (swapchain_ == nullptr || device_lost_) return false;
   // 支持 tearing 时用 Present(0, ALLOW_TEARING)；否则 sync interval 0（立即呈现），
   // 由 App 侧的帧节流控制节奏，避免额外一个垂直同步的延迟。
+  // 失败只做标记，不在 Present 内部重试/自旋（否则设备丢失后会每帧空转卡住消息循环）：
+  // 设备丢失由 App 调 RecoverFromDeviceLost 重建设备/交换链，重建失败则退出。
   const UINT flags = tearing_supported_ ? DXGI_PRESENT_ALLOW_TEARING : 0;
   const HRESULT hr = swapchain_->Present(0, flags);
-  if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-    device_lost_ = true;
-    CG_LOG_ERROR("D3D11 设备丢失（Present HRESULT=%ld），需要重启播放器", static_cast<long>(hr));
+  if (SUCCEEDED(hr)) {
+    present_failures_ = 0;
+    return true;
+  }
+
+  if (IsDeviceLostHresult(hr)) {
+    MarkDeviceLost(static_cast<long>(hr), "Present");
     return false;
   }
+
+  if (++present_failures_ >= kPresentFailureLimit) {
+    // 连续失败到上限：按“设备不可用”处理，让 App 重建或退出，而不是一直黑屏空跑。
+    MarkDeviceLost(static_cast<long>(hr), "Present 连续失败");
+    return false;
+  }
+  const uint64_t now_ms = GetTickCount64();
+  if (now_ms - last_present_log_ms_ >= 1000) {
+    last_present_log_ms_ = now_ms;
+    CG_LOG_WARN("Present 失败（HRESULT=0x%08lX，连续 %d 次），本帧跳过",
+                static_cast<unsigned long>(hr), present_failures_);
+  }
+  return false;
+}
+
+bool D3D11Renderer::RecoverFromDeviceLost(std::string* error) {
+  if (hwnd_ == nullptr) {
+    if (error != nullptr) *error = "窗口已销毁，无法重建 D3D11 设备";
+    return false;
+  }
+  if (recovery_attempts_ >= kMaxDeviceRecoveryAttempts) {
+    if (error != nullptr) {
+      *error = "D3D11 设备重建已连续失败 " + std::to_string(recovery_attempts_) + " 次";
+    }
+    return false;
+  }
+
+  ++recovery_attempts_;
+  CG_LOG_WARN("D3D11 设备丢失：重建 ID3D11Device 与交换链（第 %d/%d 次）", recovery_attempts_,
+              kMaxDeviceRecoveryAttempts);
+
+  ReleaseDeviceResources();
+  device_lost_ = false;
+  present_failures_ = 0;
+  adapter_name_.clear();
+
+  std::string local_error;
+  const bool created = CreateDevice(&local_error) && CreateSwapChain(&local_error) &&
+                       CreateBackbufferViews(&local_error) && CreatePipeline(&local_error);
+  if (!created) {
+    device_lost_ = true;
+    ReleaseDeviceResources();  // 清掉半初始化的对象，下一次重建从干净状态开始
+    if (error != nullptr) *error = "D3D11 设备重建失败：" + local_error;
+    CG_LOG_ERROR("D3D11 设备重建失败：%s", local_error.c_str());
+    return false;
+  }
+
+  recovery_attempts_ = 0;
+  CG_LOG_INFO("D3D11 设备已重建：%s（%dx%d，ALLOW_TEARING=%s）", adapter_name_.c_str(), width_,
+              height_, tearing_supported_ ? "支持" : "不支持");
   return true;
+}
+
+void D3D11Renderer::MarkDeviceLost(long hr, const char* reason) {
+  if (device_lost_) return;  // 已经标记过：避免每帧刷同一条日志
+  device_lost_ = true;
+  const char* text = reason != nullptr ? reason : "未知";
+  if (hr != 0) {
+    CG_LOG_ERROR(
+        "D3D11 设备丢失/交换链失效（%s，HRESULT=0x%08lX）：标记为需要重建，"
+        "由 App 重建设备或退出",
+        text, static_cast<unsigned long>(hr));
+  } else {
+    CG_LOG_ERROR(
+        "D3D11 渲染设备不可用（%s）：标记为需要重建，由 App 重建设备或退出", text);
+  }
 }
 
 void D3D11Renderer::ReleaseBackbufferViews() {
@@ -478,7 +638,7 @@ void D3D11Renderer::ReleaseVideoTextures() {
   video_height_ = 0;
 }
 
-void D3D11Renderer::Shutdown() {
+void D3D11Renderer::ReleaseDeviceResources() {
   if (context_ != nullptr) {
     context_->ClearState();
     context_->Flush();
@@ -491,9 +651,16 @@ void D3D11Renderer::Shutdown() {
   ReleaseAndNull(&swapchain_);
   ReleaseAndNull(&context_);
   ReleaseAndNull(&device_);
+}
+
+void D3D11Renderer::Shutdown() {
+  ReleaseDeviceResources();
   hwnd_ = nullptr;
   width_ = 1;
   height_ = 1;
+  device_lost_ = false;
+  recovery_attempts_ = 0;
+  present_failures_ = 0;
 }
 
 }  // namespace cg

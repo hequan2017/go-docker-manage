@@ -6,6 +6,7 @@
 //	GET    /api/pool
 //	GET    /api/vms
 //	POST   /api/vms                 分配（池空返回 202 + 排队信息）
+//	POST   /api/vms/release-by-session 按会话号兜底释放（分配超时/502 时控制面拿不到 vmName）
 //	POST   /api/vms/{name}/launch   在已分配的 VM 内启动 cg-agent
 //	POST   /api/vms/{name}/release  释放（默认软重置，reset=false 丢弃重建）
 //	POST   /api/vms/{name}/reset    重置（?hard=1）
@@ -102,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/pool", s.handlePool)
 	mux.HandleFunc("GET /api/vms", s.handleListVMs)
 	mux.HandleFunc("POST /api/vms", s.handleAllocate)
+	mux.HandleFunc("POST /api/vms/release-by-session", s.handleReleaseBySession)
 	mux.HandleFunc("POST /api/vms/{name}/launch", s.handleLaunch)
 	mux.HandleFunc("POST /api/vms/{name}/release", s.handleRelease)
 	mux.HandleFunc("POST /api/vms/{name}/reset", s.handleReset)
@@ -492,6 +494,57 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		"vm":        result.VM,
 		"action":    result.Action,
 		"accepted":  result.Accepted,
+		"elapsedMs": result.Elapsed.Milliseconds(),
+		"pool":      s.pool.Stats(),
+	}
+	if result.Warning != "" {
+		data["warning"] = result.Warning
+	}
+	if result.Accepted {
+		writeAccepted(w, data)
+		return
+	}
+	writeOK(w, data)
+}
+
+// releaseBySessionRequest POST /api/vms/release-by-session 请求体。
+type releaseBySessionRequest struct {
+	// SessionID 控制面分配 VM 时使用的会话号（VM.SessionID）。
+	SessionID string `json:"sessionId"`
+	// Reset 缺省 true：软重置回池；false 表示丢弃重建。
+	Reset *bool `json:"reset"`
+}
+
+// handleReleaseBySession 按会话号释放虚拟机，供控制面在分配请求超时/5xx 时兜底回收。
+//
+// 控制面此时没有 vmName，只能凭 sessionNo 查找；节点按 VM.SessionID 定位实例。
+// 幂等：找不到返回 404；已 ready 返回 200 + action=noop；重置中返回 202 + reset_in_progress。
+func (s *Server) handleReleaseBySession(w http.ResponseWriter, r *http.Request) {
+	var req releaseBySessionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		respondError(w, errBadRequest("解析按会话释放请求失败：%v", err))
+		return
+	}
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	reset := true
+	if req.Reset != nil {
+		reset = *req.Reset
+	}
+	ctx, cancel := s.detachedContext(r, s.opTimeout)
+	defer cancel()
+	result, err := s.pool.ReleaseBySession(ctx, req.SessionID, reset)
+	if err != nil {
+		respondError(w, mapPoolError(err))
+		return
+	}
+	data := map[string]any{
+		"sessionId": req.SessionID,
+		"vmName":    result.VM.Name,
+		"vm":        result.VM,
+		"action":    result.Action,
+		"accepted":  result.Accepted,
+		// noop 表示实例已回池或已被其他会话复用，本次没有改变状态，控制面无需重试。
+		"released":  result.Action != "noop",
 		"elapsedMs": result.Elapsed.Milliseconds(),
 		"pool":      s.pool.Stats(),
 	}

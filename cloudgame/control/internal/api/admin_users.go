@@ -60,10 +60,20 @@ func (s *Server) loadAdminUserViews(users []store.User) ([]adminUserView, error)
 	return views, nil
 }
 
-// handleAdminListUsers 用户列表。
+// handleAdminListUsers 用户列表，支持可选 keyword / page / pageSize。
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
-	var users []store.User
-	if err := s.db.Order("id ASC").Find(&users).Error; err != nil {
+	pg, err := parsePagination(r)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	q := s.db.Model(&store.User{})
+	if keyword := strings.TrimSpace(r.URL.Query().Get("keyword")); keyword != "" {
+		like := "%" + keyword + "%"
+		q = q.Where("username LIKE ? OR nickname LIKE ? OR role LIKE ? OR CAST(id AS TEXT) LIKE ?", like, like, like, like)
+	}
+	users, total, err := pageQuery[store.User](q, "id ASC", pg, 0)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
@@ -72,7 +82,11 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, views)
+	if !pg.Paged {
+		writeOK(w, views)
+		return
+	}
+	writePaged(w, views, total, pg)
 }
 
 // adminUserUpdateReq 只允许改角色与状态。
@@ -247,16 +261,31 @@ type orderRow struct {
 }
 
 // handleAdminOrders 计费流水：只列会话扣费（type=consume），默认最近 50 条。
+// 带 page 时返回 {items,total,page,pageSize}；不带 page 时沿用 limit（默认 50，上限 200）。
 func (s *Server) handleAdminOrders(w http.ResponseWriter, r *http.Request) {
-	limit := queryInt(r, "limit", 50, 200)
-	rows := make([]orderRow, 0, limit)
-	if err := s.db.Table("wallet_transactions AS t").
-		Select("t.id, t.user_id, COALESCE(u.username, '') AS username, t.session_id, t.session_no, t.amount_cents, t.balance_after_cents, t.remark, t.created_at").
-		Joins("LEFT JOIN users AS u ON u.id = t.user_id").
-		Where("t.type = ?", store.TxConsume).
-		Order("t.id DESC").Limit(limit).Scan(&rows).Error; err != nil {
+	pg, err := parsePagination(r)
+	if err != nil {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, rows)
+	keyword := strings.TrimSpace(r.URL.Query().Get("keyword"))
+	limit := queryInt(r, "limit", 50, 200)
+	q := s.db.Table("wallet_transactions AS t").
+		Select("t.id, t.user_id, COALESCE(u.username, '') AS username, t.session_id, t.session_no, t.amount_cents, t.balance_after_cents, t.remark, t.created_at").
+		Joins("LEFT JOIN users AS u ON u.id = t.user_id").
+		Where("t.type = ?", store.TxConsume)
+	if keyword != "" {
+		like := "%" + keyword + "%"
+		q = q.Where("t.session_no LIKE ? OR t.remark LIKE ? OR u.username LIKE ? OR CAST(t.id AS TEXT) LIKE ?", like, like, like, like)
+	}
+	rows, total, err := pageQuery[orderRow](q, "t.id DESC", pg, limit)
+	if err != nil {
+		respondError(w, err)
+		return
+	}
+	if !pg.Paged {
+		writeOK(w, rows)
+		return
+	}
+	writePaged(w, rows, total, pg)
 }

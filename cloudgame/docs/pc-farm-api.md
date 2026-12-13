@@ -60,17 +60,21 @@
 
 ## 3. 节点代理接口
 
-节点代理（node-agent）轮询取任务、回报进度；`X-Node-Token` 必须等于配置 `NodeAgent.Token`。
+节点代理（node-agent）轮询取任务、回报进度；`X-Node-Token` 为该节点的独立令牌（管理端
+`agentToken`）。控制面按令牌哈希定位节点：领取任务忽略 query `nodeId`，只返回令牌节点任务；
+回报结果校验 `task.nodeId` 归属，跨节点返回 403。节点未配置独立令牌时才回退全局
+`NodeAgent.Token`（仅开发，打 WARN）。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | /api/node-agent/tasks?nodeId= | 取该节点 pending 任务并置 running，返回 `{task}`；无任务返回 `{task:null}` |
+| GET | /api/node-agent/tasks | 取令牌对应节点的 pending 任务并置 running，返回 `{task}`；无任务返回 `{task:null}`。全局令牌回退模式仍需 `?nodeId=` |
 | POST | /api/node-agent/tasks/{id}/result | `{status:success\|failed,progress,message}`，置终态 |
 
 ## 4. 配置
 
 ```yaml
 NodeAgent:
+  # 仅开发兜底；生产为每个节点在管理端配置独立 agentToken
   Token: dev-node-token
 ```
 

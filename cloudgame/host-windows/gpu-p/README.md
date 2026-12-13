@@ -79,7 +79,8 @@ Hyper-V 无法把它们序列化进检查点，也无法在迁移目标机上复
 
 - `Set-VM -CheckpointType Disabled`（脚本已设），避免误操作产生不可用的检查点；
 - 预热池只能靠「**关机模板 + 复制 VHDX + 重跑 -DriverCopyOnly**」，不能靠 checkpoint 恢复；
-- 升级宿主机驱动、打补丁必须停机窗口，不能在线迁移规避。
+- 升级宿主机驱动、打补丁必须停机窗口，不能在线迁移规避；
+- 母盘（模板 VM → 只读 L0 → L1）的完整制作流程见第 10 节。
 
 ## 4. Windows 授权提醒
 
@@ -94,7 +95,8 @@ Hyper-V 无法把它们序列化进检查点，也无法在迁移目标机上复
 
 ## 5. 客户机内还需要做什么
 
-1. **系统**：Windows Server 2022 或 Windows 11 Pro/Enterprise；装完打齐补丁再关机做模板。
+1. **系统**：Windows Server 2022 或 Windows 11 Pro/Enterprise；装完打齐补丁再关机做模板
+   （模板 VM 用 `New-GoldenVm.ps1` 建，导出用 `Export-GoldenImage.ps1`，见第 10 节）。
 2. **集成服务**：Win11 自带；Server 安装 Hyper-V Integration Services。
    确认网络、心跳、时间同步正常（`Get-VMIntegrationService -VMName <名称>`）。
 3. **驱动**：GPU-P 用脚本复制的 DLL，**不要**装官方驱动包；DDA 才装官方驱动。
@@ -170,3 +172,102 @@ Get-VM | ForEach-Object { Get-VMGpuPartitionAdapter -VMName $_.Name -ErrorAction
    写进变更流程。
 4. 删除 VM 时默认保留 VHDX，别顺手加 `-DeleteVhd` 把模板删了。
 5. 客户机 Windows 授权、RDS CAL、NVIDIA 商用条款都要单独确认（见第 4 节）。
+## 10. 黄金镜像流水线脚本（New-GoldenVm / Export-GoldenImage）
+
+两个脚本把「装一次系统」变成可重复的母盘发布：
+
+```
+New-GoldenVm.ps1（建模板 VM）
+   -> 装 Windows / 驱动 / agent
+   -> prepare-golden.ps1 -CheckOnly（自检）→ -Sysprep -Confirm（关机）
+   -> Export-GoldenImage.ps1（只读 L0 + meta.json，可选 -CreateGameLayer 建 L1）
+   -> node-agent Pools 池引用
+```
+
+> 与 `New-GameVm.ps1` 的分工：`New-GameVm.ps1` 造**会话** VM（挂 GPU-P 分区 + 复制驱动）；
+> `New-GoldenVm.ps1` 造**母盘** VM（先挂 ISO 装系统）。两者硬件规格一致，装完系统后仍用
+> `New-GameVm.ps1 -DriverCopyOnly` 复制驱动。完整流程见 [../../docs/pc-farm.md](../../docs/pc-farm.md) 第 3 节。
+
+### 10.1 New-GoldenVm.ps1
+
+```powershell
+# 建模板 VM（不自动装系统），装完系统后再补驱动
+.\New-GoldenVm.ps1 -VMName CG-GOLDEN-01 -ISO 'D:\ISO\Win11_23H2.iso' -MemoryGB 16 -CPUs 8
+# 纯 CPU 镜像（宿主机没有可分区 GPU）
+.\New-GoldenVm.ps1 -VMName CG-GOLDEN-01 -ISO 'D:\ISO\Win11_23H2.iso' -SkipGpuPartition
+# 重建同名 VM 与系统盘（客户机内容会丢）
+.\New-GoldenVm.ps1 -VMName CG-GOLDEN-01 -ISO 'D:\ISO\Win11_23H2.iso' -RecreateVhd -Confirm
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-VMName` | 必填 | 字母/数字/点/下划线/连字符，且以字母或数字开头 |
+| `-ISO` | 必填 | Windows 安装 ISO（`.iso`），只挂到虚拟光驱，不自动安装 |
+| `-VhdPath` | `<VmRoot>\<VMName>\Virtual Hard Disks\<VMName>-system.vhdx` | 系统盘路径 |
+| `-VhdSizeGB` | 80 | 空白 VHDX 大小（≥40） |
+| `-MemoryGB` | 16 | 固定内存（≥8，动态内存强制关闭） |
+| `-CPUs` | 8 | 虚拟处理器（别名 `-ProcessorCount`） |
+| `-SwitchName` | Default Switch | 必须已存在的虚拟交换机 |
+| `-GpuIndex` | 0 | 第几张可分区 GPU（`Get-VMHostPartitionableGpu` 下标） |
+| `-SkipGpuPartition` | 关 | 不挂 GPU-P 分区（纯 CPU 镜像） |
+| `-VmRoot` | `%ProgramData%\CloudGame\Hyper-V` | VM 与磁盘根目录 |
+| `-RecreateVhd` | 关 | 删除已存在的系统盘后重建（必须同时 `-Confirm`） |
+| `-StartAfterCreate` | 关 | 建完立即启动，进控制台装系统 |
+| `-Confirm` | 关 | 确认破坏性操作（重建同名 VM、删除系统盘） |
+
+建好后的规格：Gen2、固定内存、关动态内存/检查点/自动启动、ISO 设为第一启动项、
+Secure Boot（MicrosoftWindows 模板）+ vTPM（Win11 安装要求 TPM 2.0，失败只告警）、
+可选 GPU-P（`GuestControlledCacheTypes` + LowMMIO 1GB + HighMMIO 32GB）、默认 1920x1080。
+
+### 10.2 Export-GoldenImage.ps1
+
+```powershell
+# 首次导出 L0（模板 VM 已关机、sysprep 已完成）
+.\Export-GoldenImage.ps1 -VMName CG-GOLDEN-01 -ImageID win11-base -Version 2026.12.13
+# 同时建空 L1 游戏层（游戏要之后挂进构建 VM 安装）
+.\Export-GoldenImage.ps1 -VMName CG-GOLDEN-01 -ImageID win11-base -CreateGameLayer default
+# 覆盖已发布的 L0（旧 L1 全部失效，必须 -Confirm）
+.\Export-GoldenImage.ps1 -VMName CG-GOLDEN-01 -ImageID win11-base -Confirm -VerifyCopy
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-VMName` | 必填 | 模板虚拟机名称 |
+| `-ImageID` | 必填 | 镜像目录名，必须与 node-agent 的 `ImageID` 一致 |
+| `-ImagesRoot` | `C:\cg\images` | 镜像根目录（与 node-agent `ImagesRoot` 对应） |
+| `-Version` | 当天 `yyyy.MM.dd` | 版本号，写入 `meta.json`；换驱动/补丁要换版本 |
+| `-DriverVersion` | 宿主机 `nvidia-smi` | NVIDIA 驱动版本，读不到时写 `unknown` |
+| `-SourceVhdPath` | VM 第一块硬盘 | 模板 VM 的系统盘 |
+| `-CreateGameLayer` | 空 | GameID；用 `New-VHD -Differencing` 建 `games\<GameID>.vhdx`（L1） |
+| `-SkipPrecheck` | 关 | 跳过只读挂载预检（磁盘被占用时兜底） |
+| `-VerifyCopy` | 关 | 复制后比对源盘/目标盘 SHA-256（多一遍全盘读取） |
+| `-Confirm` | 关 | 确认破坏性操作（强制关机、覆盖 L0、覆盖 L1） |
+
+产物：
+
+```
+C:\cg\images\win11-base\
+  system.vhdx          L0 系统盘，只读；SHA-256 记在 meta.json
+  meta.json            版本 / 驱动 / 时间 / hash / 预检结果 / L1 清单
+  games\default.vhdx   L1 差分盘，父盘为 system.vhdx，只读
+```
+
+行为与边界：
+
+- 模板 VM 必须 `Off`；不是 `Off` 且没加 `-Confirm` 直接报错，加了才会 `Stop-VM -Force`。
+- 系统盘必须是独立盘（Dynamic/Fixed）；差分盘会被拒绝（L0 不能是别人的子盘）。
+- 预检只读挂载：找不到已安装的 Windows → 失败；没有 sysprep 成功标记 → 告警但继续。
+- 覆盖 `system.vhdx` 或同名 L1 必须 `-Confirm`，且旧差分链会失效（脚本会列出受影响的 L1 名字）。
+- L0/L1 会置文件只读 + `Set-VHD -ReadOnly`；之后 `-DriverCopyOnly`、打补丁、装游戏都要先取消只读。
+- 退出码：成功 0；参数/前置检查失败用 `throw`（非 0）。导出是重 IO 操作，没有 `-DryRun`。
+
+### 10.3 排错入口
+
+| 现象 | 处理 |
+|---|---|
+| 导出报“系统盘是差分盘” | 模板 VM 的系统盘是别的 L1；先合并成独立盘再导出 |
+| 导出报找不到 Windows | 确认 `-SourceVhdPath`，或先在客户机装完系统 |
+| 复制后大小不一致 | 目标盘空间不足/复制中断；清理后重跑，`-VerifyCopy` 确认内容 |
+| `-DriverCopyOnly` 报文件占用 | L0 还是只读，或 VM 没关机 |
+
+更完整的错误表见 [../../docs/pc-farm.md](../../docs/pc-farm.md) 第 3.7 节。

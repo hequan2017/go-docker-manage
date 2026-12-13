@@ -5,13 +5,12 @@ package api
 //	POST /api/admin/nodes/{nodeKey}/heartbeat
 //
 // node-agent 每 10 秒上报一次 {activeSessions,capacity,status}，鉴权用
-// Authorization: Bearer <NodeAgent.Token>（常量时间比较），不走管理端 JWT。
+// Authorization: Bearer <该节点独立令牌>（按 SHA-256 哈希定位节点），不走管理端 JWT。
 // 上报的 activeSessions 只写入 reported_active_sessions 做对账展示，绝不覆盖控制面
 // 权威的 active_sessions（P1-1：双写会导致容量控制超卖）。
-// 契约见 cloudgame/docs/integration.md §1。
+// 契约见 cloudgame/docs/integration.md §0/§1。
 
 import (
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"strconv"
@@ -29,15 +28,38 @@ type nodeHeartbeatPayload struct {
 	Status         *string `json:"status"`
 }
 
-// validNodeHeartbeatToken 校验 Authorization: Bearer <NodeAgent.Token>。
-// 令牌未配置或请求未携带时一律拒绝，避免控制面空令牌放行任何节点。
-func (s *Server) validNodeHeartbeatToken(r *http.Request) bool {
-	want := strings.TrimSpace(s.cfg.NodeAgent.Token)
-	got := bearerToken(r)
-	if want == "" || got == "" {
-		return false
+// authenticateNodeHeartbeat 校验心跳身份并返回本次心跳对应的节点：
+//   - 先按 Bearer 令牌的 SHA-256 哈希定位节点；命中时路径 nodeKey 必须属于该节点
+//     （数字主键 / agentKey / name 任一），否则 403，避免跨节点覆盖状态；
+//   - 未命中时回退全局 NodeAgent.Token（仅开发，打 WARN），再按 nodeKey 定位；
+//     目标节点已配置独立令牌时拒绝，防止共享令牌越过每节点隔离。
+func (s *Server) authenticateNodeHeartbeat(r *http.Request, key string) (*store.Node, error) {
+	token := bearerToken(r)
+	if token == "" {
+		return nil, errUnauthorized("缺少节点心跳令牌")
 	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	node, err := s.findNodeByAgentToken(token)
+	if err != nil {
+		return nil, err
+	}
+	if node != nil {
+		if !nodeMatchesKey(node, key) {
+			return nil, errForbidden("节点令牌与路径节点标识不匹配")
+		}
+		return node, nil
+	}
+	if !s.matchesLegacyNodeToken(token) {
+		return nil, errUnauthorized("缺少或错误的节点心跳令牌")
+	}
+	target, err := s.findNodeByKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(target.AgentTokenHash) != "" {
+		return nil, errForbidden("该节点已配置独立 agentToken，必须使用节点令牌上报心跳")
+	}
+	warnLegacyNodeToken("节点心跳")
+	return target, nil
 }
 
 // findNodeByKey 按 nodeKey 定位节点：先按数字主键，找不到再按 agent_key，最后按 name。
@@ -73,16 +95,12 @@ func (s *Server) findNodeByKey(key string) (*store.Node, error) {
 // 心跳失败不影响会话；节点状态只接受 online/degraded/offline。
 // 活跃会话数以控制面的 active_sessions 为准，心跳只记录节点自报值。
 func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
-	if !s.validNodeHeartbeatToken(r) {
-		writeErr(w, CodeUnauthorized, "缺少或错误的节点心跳令牌")
-		return
-	}
 	key := strings.TrimSpace(r.PathValue("nodeKey"))
 	if key == "" {
 		writeErr(w, CodeBadRequest, "节点标识不能为空")
 		return
 	}
-	node, err := s.findNodeByKey(key)
+	node, err := s.authenticateNodeHeartbeat(r, key)
 	if err != nil {
 		respondError(w, err)
 		return
@@ -134,5 +152,5 @@ func (s *Server) handleNodeHeartbeat(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	writeOK(w, map[string]any{"node": node})
+	writeOK(w, map[string]any{"node": nodeViewOf(*node)})
 }

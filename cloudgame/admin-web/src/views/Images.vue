@@ -1,12 +1,13 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList } from '../utils/data'
+import { asPage } from '../utils/data'
 import {
   IMAGE_KIND_OPTIONS,
   IMAGE_STATUS_OPTIONS,
@@ -20,9 +21,13 @@ const saving = ref(false)
 const statusUpdatingId = ref(null)
 const images = ref([])
 const loadError = ref('')
+// 父镜像下拉框与 parentLabel 需要完整镜像目录；列表本身走服务端分页。
+const catalogImages = ref([])
+// 服务端分页：page 从 1 开始，默认 20/页；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let loadSeq = 0
 
-// 服务端支持 kind/status 过滤，这里一次拉全量后在本地筛选：
-// 既能给父镜像下拉框保留完整数据，也能在筛选时继续展示各状态计数。
+// kind/status 由服务端过滤，筛选变化时回到第 1 页。
 const kindFilter = ref('')
 const statusFilter = ref('')
 
@@ -72,14 +77,6 @@ const rules = {
   ],
 }
 
-const filteredImages = computed(() =>
-  images.value.filter((image) => {
-    if (kindFilter.value && image.kind !== kindFilter.value) return false
-    if (statusFilter.value && image.status !== statusFilter.value) return false
-    return true
-  }),
-)
-
 const counts = computed(() => {
   const result = { system: 0, game: 0, building: 0, ready: 0, deprecated: 0 }
   for (const image of images.value) {
@@ -91,13 +88,15 @@ const counts = computed(() => {
 
 // game 镜像只能挂在 system 镜像下；编辑时排除自己，避免形成自引用。
 const systemImageOptions = computed(() =>
-  images.value.filter((image) => image.kind === 'system' && image.id !== editingId.value),
+  catalogImages.value.filter((image) => image.kind === 'system' && image.id !== editingId.value),
 )
 
 function parentLabel(row) {
   const parentId = Number(row.parentId)
   if (!parentId) return '未设置'
-  const parent = images.value.find((image) => image.id === parentId)
+  const parent =
+    catalogImages.value.find((image) => image.id === parentId) ||
+    images.value.find((image) => image.id === parentId)
   if (!parent) return '#' + parentId
   return parent.name + '（' + statusMeta('image', parent.status).label + '）'
 }
@@ -135,18 +134,61 @@ function statusAction(row) {
 }
 
 async function load() {
-  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    images.value = asList(await adminApi.images())
+    const params = { page: paging.page, pageSize: paging.pageSize }
+    if (kindFilter.value) params.kind = kindFilter.value
+    if (statusFilter.value) params.status = statusFilter.value
+    const data = await adminApi.images(params)
+    if (seq !== loadSeq) return
+    const page = asPage(data, paging.pageSize)
+    images.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
   } catch (error) {
     // 提示由 axios 拦截器统一处理
-    loadError.value = '镜像列表加载失败：' + (error.bizMessage || '未知错误')
+    if (seq === loadSeq) loadError.value = '镜像列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
+
+// 不带 page 拉全量镜像目录（老接口同样返回数组），供父镜像选择与名称回显使用。
+async function loadCatalog() {
+  try {
+    const data = await adminApi.images({}, { silent: true })
+    catalogImages.value = asPage(data, 1000).items
+  } catch (error) {
+    // 目录只是辅助数据，失败时保留上一次结果，不覆盖列表错误提示。
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([load(), loadCatalog()])
+}
+
+function reloadFromFirstPage() {
+  paging.page = 1
+  load()
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  load()
+}
+
+watch([kindFilter, statusFilter], reloadFromFirstPage)
 
 function openCreate() {
   dialogMode.value = 'create'
@@ -202,7 +244,7 @@ async function submit() {
       ElMessage.success('镜像已创建，默认状态为「构建中」，制作完成后请点击「设为就绪」')
     }
     dialogVisible.value = false
-    await load()
+    await refreshAll()
   } catch (error) {
     // 提示由 axios 拦截器统一处理
   } finally {
@@ -227,7 +269,7 @@ async function changeStatus(row) {
   try {
     await adminApi.updateImageStatus(row.id, action.next)
     ElMessage.success(action.success)
-    await load()
+    await refreshAll()
   } catch (error) {
     // 提示由 axios 拦截器统一处理
   } finally {
@@ -250,13 +292,16 @@ async function remove(row) {
   try {
     await adminApi.deleteImage(row.id)
     ElMessage.success('镜像已删除')
-    await load()
+    await refreshAll()
   } catch (error) {
     // 提示由 axios 拦截器统一处理
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  loadCatalog()
+})
 </script>
 
 <template>
@@ -266,7 +311,7 @@ onMounted(load)
       subtitle="登记系统母盘与游戏增量盘，维护版本、父盘与就绪状态；重装/更新任务按这里的镜像下发"
     >
       <template #actions>
-        <el-button :loading="loading" @click="load">
+        <el-button :loading="loading" @click="refreshAll">
           <AppIcon name="refresh" :size="16" />
           <span class="btn-text">刷新</span>
         </el-button>
@@ -300,13 +345,13 @@ onMounted(load)
           />
         </el-select>
         <span class="summary muted small">
-          共 {{ images.length }} 个 · 系统 {{ counts.system }} · 游戏 {{ counts.game }} · 就绪
+          共 {{ paging.total }} 个 · 本页系统 {{ counts.system }} · 游戏 {{ counts.game }} · 就绪
           {{ counts.ready }} · 构建中 {{ counts.building }} · 已弃用 {{ counts.deprecated }}
         </span>
         <div class="spacer" />
       </div>
 
-      <el-table v-loading="loading" :data="filteredImages" style="width: 100%">
+      <el-table v-loading="loading" :data="images" style="width: 100%">
         <el-table-column label="镜像" min-width="200">
           <template #default="{ row }">
             <div class="name-cell">
@@ -378,6 +423,16 @@ onMounted(load)
           />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog

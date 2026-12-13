@@ -3,7 +3,7 @@
 <#
 .SYNOPSIS
     云游戏 Windows 客户机「黄金镜像」准备：休眠/睡眠/更新重启/GameBar/GameDVR、固定分辨率、
-    关锁屏屏保、游戏用户与自动登录、安装 cg-agent、清理临时文件，可选 sysprep。
+    关锁屏屏保、游戏用户与自动登录、安装 cg-agent、清理临时文件，sysprep 前检查清单（-CheckOnly），可选 sysprep。
 
 .DESCRIPTION
     执行位置：客户机（VM）内，管理员权限；建议在一台干净的 Windows 上装完驱动/运行库后执行一次。
@@ -20,6 +20,8 @@
       8. 调用同目录 install-agent.ps1 安装 cg-agent 与登录任务
       9. 清理临时目录与回收站
      10. 可选 -Sysprep：sysprep /generalize /oobe /shutdown（关机，VM 变模板）
+     11. sysprep 前检查清单：驱动/DLL、cg-agent、分辨率、更新与挂起重启、账户、sysprep 历史
+         （只读；-Sysprep 前有失败项会被拦下，-CheckOnly 可单独跑）
 
     自动登录的明文风险（必读）：
       * AutoAdminLogon 把密码以明文写进 HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon 的
@@ -37,6 +39,7 @@
       * sysprep /generalize 可能清理自动登录与部分个性化设置；若部署后需要自动登录，请在首次开机后再配置。
       * 分辨率复位依赖 Set-DisplayResolution（客户端 Windows 通常没有）；缺失时只给警告，不静默跳过。
       * 本脚本不修改执行策略、防火墙、UAC 或 Defender 策略。
+      * -CheckOnly 是只读自检：不写注册表、不建用户、不装 agent、不清理、不 sysprep、不写报告。
 
 .PARAMETER Profile
     画质档位：1080p60=1920x1080、2k60=2560x1440、4k144=3840x2160；刷新率需 NVIDIA 控制面板固定。
@@ -80,6 +83,13 @@
 .PARAMETER SkipUpdatePolicy
     不写 Windows 更新策略（统一走 WSUS/Intune 时使用）。
 
+.PARAMETER CheckOnly
+    只读自检：只执行「sysprep 前检查清单」，不写注册表、不建用户、不装 agent、不清理、不 sysprep、不写报告。
+    有失败项退出码 1。与 -Sysprep / -AutoLogin 互斥。
+
+.PARAMETER SkipChecks
+    跳过 sysprep 前检查清单（不推荐）。不加此参数时，清单里的失败项会阻止 -Sysprep。
+
 .PARAMETER LogRoot
     报告目录，默认 C:\cg\logs；报告文件 prepare-golden.json。
 
@@ -97,6 +107,9 @@
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -Profile 2k60 -CreateUser -SkipSysprep -AgentSource D:\build\agent\Release
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -CheckOnly
 #>
 param(
     [ValidateSet('1080p60', '2k60', '4k144')][string]$Profile = '1080p60',
@@ -114,6 +127,8 @@ param(
     [switch]$SkipDisplay,
     [switch]$SkipUpdatePolicy,
     [string]$LogRoot = 'C:\cg\logs',
+    [switch]$CheckOnly,
+    [switch]$SkipChecks,
     [switch]$DryRun,
     [switch]$Confirm
 )
@@ -124,6 +139,10 @@ $script:Steps = New-Object System.Collections.ArrayList
 $script:StartedAt = Get-Date
 $script:Failures = 0
 $script:CleanupEntries = New-Object System.Collections.ArrayList
+$script:Checks = New-Object System.Collections.ArrayList
+$script:CheckPassed = 0
+$script:CheckWarnings = 0
+$script:CheckFailures = 0
 $script:ProfileTable = @{
     '1080p60' = @{ Width = 1920; Height = 1080; Hz = 60 }
     '2k60'    = @{ Width = 2560; Height = 1440; Hz = 60 }
@@ -164,6 +183,18 @@ if ($Sysprep) {
     if (-not (Get-Command 'Get-LocalUser' -ErrorAction SilentlyContinue)) {
         Write-Host '  提示：当前系统没有 LocalAccounts 模块，用户检查会跳过。' -ForegroundColor Yellow
     }
+}
+if ($CheckOnly -and $Sysprep) {
+    throw '-CheckOnly 与 -Sysprep 互斥：自检只读，不会写系统也不会关机。'
+}
+if ($CheckOnly -and $AutoLogin) {
+    throw '-CheckOnly 与 -AutoLogin 互斥：自检不写注册表（自动登录会写明文密码）。'
+}
+if ($CheckOnly -and $CreateUser) {
+    Write-Host '  提示：-CheckOnly 下不会创建用户（-CreateUser 被忽略）。' -ForegroundColor Yellow
+}
+if ($CheckOnly -and $SkipChecks) {
+    Write-Host '  提示：-CheckOnly 必定执行检查清单（-SkipChecks 被忽略）。' -ForegroundColor Yellow
 }
 
 $script:LogRootPath = [Environment]::ExpandEnvironmentVariables($LogRoot)
@@ -370,6 +401,295 @@ function Test-LocalGroupMember {
     return $false
 }
 
+function Add-Check {
+    param(
+        [string]$Name,
+        [ValidateSet('通过', '警告', '失败')][string]$State,
+        [string]$Detail = '',
+        [string]$Fix = ''
+    )
+    if ($State -eq '失败') { $script:CheckFailures++ }
+    if ($State -eq '警告') { $script:CheckWarnings++ }
+    if ($State -eq '通过') { $script:CheckPassed++ }
+    $null = $script:Checks.Add([PSCustomObject]@{ Name = $Name; State = $State; Detail = $Detail; Fix = $Fix })
+    $color = 'Gray'
+    if ($State -eq '通过') { $color = 'Green' }
+    if ($State -eq '警告') { $color = 'Yellow' }
+    if ($State -eq '失败') { $color = 'Red' }
+    if ($Detail) {
+        Write-Host ('  [{0}] {1} — {2}' -f $State, $Name, $Detail) -ForegroundColor $color
+    } else {
+        Write-Host ('  [{0}] {1}' -f $State, $Name) -ForegroundColor $color
+    }
+    if ($Fix) {
+        Write-Host ('         修复：' + $Fix) -ForegroundColor DarkGray
+    }
+}
+
+function Get-RegValueSafe {
+    param([string]$Path, [string]$Name)
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) { return $null }
+        $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+        return $item.$Name
+    } catch {
+        return $null
+    }
+}
+
+function Get-PendingRebootReasons {
+    $reasons = New-Object System.Collections.ArrayList
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+        $null = $reasons.Add('Windows Update 已安装补丁等待重启')
+    }
+    if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        $null = $reasons.Add('组件安装（CBS）等待重启')
+    }
+    $pendingRenames = Get-RegValueSafe -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations'
+    if ($null -ne $pendingRenames -and @($pendingRenames).Count -gt 0) {
+        $null = $reasons.Add('存在挂起的文件改名/删除操作')
+    }
+    return $reasons
+}
+
+function Get-DisplayState {
+    $state = [PSCustomObject]@{ Width = 0; Height = 0; Hz = 0; Name = '' }
+    try {
+        foreach ($controller in @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)) {
+            $width = 0
+            if ($controller.CurrentHorizontalResolution) { $width = [int]$controller.CurrentHorizontalResolution }
+            if ($width -le 0) { continue }
+            if ([string]$controller.Name -match 'Basic Display|Remote') { continue }
+            $state.Width = $width
+            $state.Height = [int]$controller.CurrentVerticalResolution
+            $state.Hz = [int]$controller.CurrentRefreshRate
+            $state.Name = [string]$controller.Name
+            break
+        }
+    } catch {
+        return $state
+    }
+    return $state
+}
+function Invoke-SysprepReadinessCheck {
+    $script:CheckPassed = 0
+    $script:CheckWarnings = 0
+    $script:CheckFailures = 0
+    $target = $script:ProfileTable[$Profile]
+
+    # ---- 1. 系统版本 ----
+    $os = $null
+    try { $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop } catch { $os = $null }
+    if ($os) {
+        $caption = ([string]$os.Caption -replace 'Microsoft\s+', '').Trim()
+        Add-Check '系统版本' '通过' ($caption + '（Build ' + [string]$os.BuildNumber + '，' + [string]$os.OSArchitecture + '）')
+    } else {
+        Add-Check '系统版本' '警告' '读取 Win32_OperatingSystem 失败' '手动确认是完整安装的 Windows，不是精简版/PE'
+    }
+
+    # ---- 2. 系统盘剩余空间 ----
+    $freeGb = -1
+    try {
+        $driveName = ([string]$env:SystemDrive).TrimEnd(':')
+        if (-not [string]::IsNullOrWhiteSpace($driveName)) {
+            $freeGb = [math]::Round(((Get-PSDrive -Name $driveName -ErrorAction Stop).Free / 1GB), 1)
+        }
+    } catch {
+        $freeGb = -1
+    }
+    if ($freeGb -lt 0) {
+        Add-Check '系统盘剩余空间' '警告' '读取失败' '手动确认剩余空间 >= 10GB（sysprep 要写 Panther 日志与页面文件）'
+    } elseif ($freeGb -lt 10) {
+        Add-Check '系统盘剩余空间' '失败' ('当前 ' + $freeGb + ' GB') '清理或扩容到 10GB 以上再 sysprep'
+    } else {
+        Add-Check '系统盘剩余空间' '通过' ('当前 ' + $freeGb + ' GB')
+    }
+
+    # ---- 3. GPU 适配器（GPU-P 必须能看见 NVIDIA 卡）----
+    $gpuName = ''
+    $gpuStatus = ''
+    try {
+        foreach ($controller in @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)) {
+            if ([string]$controller.Name -match 'NVIDIA') {
+                $gpuName = ([string]$controller.Name -replace '\s+', ' ').Trim()
+                $gpuStatus = [string]$controller.Status
+                break
+            }
+        }
+    } catch {
+        $gpuName = ''
+    }
+    if (-not $gpuName) {
+        Add-Check 'GPU 驱动（NVIDIA 适配器）' '失败' '设备管理器里看不到 NVIDIA 适配器' '在宿主机执行 New-GameVm.ps1 -DriverCopyOnly 复制驱动，再启动 VM 确认'
+    } elseif ($gpuStatus -and $gpuStatus -ne 'OK') {
+        Add-Check 'GPU 驱动（NVIDIA 适配器）' '失败' ('状态 ' + $gpuStatus) '卸载客户机里的官方驱动包，重新复制宿主机驱动（GPU-P 客户机不要装官方驱动）'
+    } else {
+        Add-Check 'GPU 驱动（NVIDIA 适配器）' '通过' $gpuName
+    }
+
+    # ---- 4. GPU-P 关键 DLL ----
+    $dllNames = @('nvapi64.dll', 'nvcuda.dll', 'nvEncodeAPI64.dll', 'nvml.dll')
+    $missingDlls = @()
+    $sys32 = Join-Path $env:SystemRoot 'System32'
+    foreach ($dll in $dllNames) {
+        if (-not (Test-Path -LiteralPath (Join-Path $sys32 $dll))) { $missingDlls += $dll }
+    }
+    if ($missingDlls.Count -gt 0) {
+        Add-Check 'GPU-P 驱动 DLL' '失败' ('缺少：' + ($missingDlls -join '、')) '宿主机驱动复制不完整：关机后重跑 -DriverCopyOnly'
+    } else {
+        Add-Check 'GPU-P 驱动 DLL' '通过' ($dllNames -join '、')
+    }
+
+    # ---- 5. nvidia-smi / 驱动版本 ----
+    $smiPath = ''
+    if ($env:ProgramFiles) { $smiPath = Join-Path $env:ProgramFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe' }
+    if (-not (Test-Path -LiteralPath $smiPath)) {
+        $cmd = Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue
+        if ($cmd) { $smiPath = [string]$cmd.Source }
+    }
+    if (Test-Path -LiteralPath $smiPath) {
+        try {
+            $output = @(& $smiPath --query-gpu=name,driver_version --format=csv,noheader 2>$null)
+            if ($output.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$output[0])) {
+                Add-Check 'nvidia-smi / 驱动版本' '通过' (([string]$output[0]).Trim() + '（客户机必须与宿主机同版本）')
+            } else {
+                Add-Check 'nvidia-smi / 驱动版本' '警告' 'nvidia-smi 没有输出' '在客户机手动执行 nvidia-smi 排查'
+            }
+        } catch {
+            Add-Check 'nvidia-smi / 驱动版本' '警告' ('执行失败：' + $_.Exception.Message) '手动执行 nvidia-smi 确认 GPU-P 驱动已生效'
+        }
+    } else {
+        Add-Check 'nvidia-smi / 驱动版本' '警告' '找不到 nvidia-smi.exe' '从宿主机 NVSMI 目录复制一份，便于验收'
+    }
+
+    # ---- 6. cg-agent 与登录任务 ----
+    $agentExe = 'C:\cg\agent\cg-agent.exe'
+    if (Test-Path -LiteralPath $agentExe) {
+        Add-Check 'cg-agent 已安装' '通过' $agentExe
+    } else {
+        Add-Check 'cg-agent 已安装' '失败' ('找不到 ' + $agentExe) '先跑 install-agent.ps1 -Source <构建输出目录>，或用本脚本 -AgentSource'
+    }
+    $taskName = 'CgAgent'
+    $taskState = ''
+    if (Get-Command 'Get-ScheduledTask' -ErrorAction SilentlyContinue) {
+        try {
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+            $taskState = [string]$task.State
+        } catch {
+            $taskState = ''
+        }
+    }
+    if ($taskState) {
+        Add-Check ('计划任务 ' + $taskName) '通过' ('状态 ' + $taskState)
+    } else {
+        Add-Check ('计划任务 ' + $taskName) '警告' '查询不到（或系统没有 ScheduledTasks 模块）' '确认 install-agent.ps1 已注册登录任务，否则 node-agent 只能手工拉 agent'
+    }
+    $resetScript = 'C:\cg\reset-session.ps1'
+    if (Test-Path -LiteralPath $resetScript) {
+        Add-Check 'guest 重置脚本' '通过' $resetScript
+    } elseif (Test-Path -LiteralPath 'C:\cg\guest\reset-session.ps1') {
+        Add-Check 'guest 重置脚本' '警告' '只在 C:\cg\guest 下找到' '复制到 C:\cg\reset-session.ps1（node-agent 的 ResetScriptPath 默认值）'
+    } else {
+        Add-Check 'guest 重置脚本' '警告' '镜像里没有 reset-session.ps1' '把 guest\reset-session.ps1 复制到 C:\cg\reset-session.ps1，否则软重置不可用'
+    }
+
+    # ---- 7. 显示模式 ----
+    $display = Get-DisplayState
+    $expect = ('{0}x{1}@{2}Hz' -f $target.Width, $target.Height, $target.Hz)
+    if ($display.Width -le 0) {
+        Add-Check '显示模式' '警告' '读不到当前分辨率（无头/虚拟显示器）' ('装虚拟显示器或假负载，手工确认 ' + $expect)
+    } elseif ($display.Width -eq [int]$target.Width -and $display.Height -eq [int]$target.Height) {
+        if ($display.Hz -gt 0 -and $display.Hz -ne [int]$target.Hz) {
+            Add-Check '显示模式' '警告' ('{0}x{1}@{2}Hz（目标 {3}Hz）' -f $display.Width, $display.Height, $display.Hz, $target.Hz) '用 NVIDIA 控制面板锁定刷新率；sysprep 后首次开机要复核'
+        } else {
+            Add-Check '显示模式' '通过' ('{0}x{1}@{2}Hz' -f $display.Width, $display.Height, $display.Hz)
+        }
+    } else {
+        Add-Check '显示模式' '警告' ('当前 {0}x{1}，目标 {2}' -f $display.Width, $display.Height, $expect) '客户端 Windows 没有 Set-DisplayResolution 时，用显示设置/NVIDIA 控制面板固定，再复核'
+    }
+    Add-Check 'HDR / 动态刷新率' '警告' '无法脚本化检测' '在显示设置与 NVIDIA 控制面板里关闭 HDR 与动态刷新率（采集会在 8bit/10bit 间跳变）'
+    # ---- 8. 更新与挂起重启 ----
+    $rebootReasons = @(Get-PendingRebootReasons)
+    if ($rebootReasons.Count -gt 0) {
+        Add-Check '挂起的重启' '失败' ($rebootReasons -join '；') '先重启一次并确认没有新的更新在装，再执行 sysprep'
+    } else {
+        Add-Check '挂起的重启' '通过' '没有检测到待重启标记'
+    }
+    $updateService = $null
+    try { $updateService = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue } catch { $updateService = $null }
+    if ($updateService -and [string]$updateService.Status -eq 'Running') {
+        Add-Check 'Windows Update 服务' '警告' 'wuauserv 正在运行，可能继续下载/安装补丁' '在维护窗口先装完补丁并重启，再 sysprep；不要直接停用服务'
+    } elseif ($updateService) {
+        Add-Check 'Windows Update 服务' '通过' ('wuauserv=' + [string]$updateService.Status)
+    } else {
+        Add-Check 'Windows Update 服务' '警告' '查询不到 wuauserv' '手动确认补丁状态（更新装到一半 sysprep 会失败）'
+    }
+
+    # ---- 9. 游戏账户与自动登录 ----
+    $userExists = $false
+    if (Get-Command 'Get-LocalUser' -ErrorAction SilentlyContinue) {
+        try {
+            $null = Get-LocalUser -Name $User -ErrorAction Stop
+            $userExists = $true
+        } catch {
+            $userExists = $false
+        }
+    }
+    if ($userExists) {
+        Add-Check ('游戏用户 ' + $User) '通过' '本地账号存在'
+    } else {
+        Add-Check ('游戏用户 ' + $User) '失败' '本地账号不存在' '加 -CreateUser 创建，或手工建号；镜像发布后 agent 任务要用它登录'
+    }
+    $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $autoLogonValue = Get-RegValueSafe -Path $winlogon -Name 'AutoAdminLogon'
+    if ([string]$autoLogonValue -eq '1') {
+        Add-Check '自动登录' '警告' 'AutoAdminLogon=1（sysprep /generalize 通常会清掉）' '发布后在首次开机里重配，或用 unattend.xml 的 AutoLogon；不要依赖 sysprep 保留'
+        $plainPassword = Get-RegValueSafe -Path $winlogon -Name 'DefaultPassword'
+        if (-not [string]::IsNullOrWhiteSpace([string]$plainPassword)) {
+            Add-Check '自动登录明文密码' '警告' '注册表里有明文 DefaultPassword' 'sysprep 前删除该值，或改用 LSA secret / 组策略'
+        }
+    } else {
+        Add-Check '自动登录' '通过' '未启用（推荐由 node-agent 拉起会话）'
+    }
+
+    # ---- 10. sysprep 自身与历史状态 ----
+    $sysprepExe = Join-Path $env:SystemRoot 'System32\Sysprep\sysprep.exe'
+    if (Test-Path -LiteralPath $sysprepExe) {
+        Add-Check 'sysprep.exe' '通过' $sysprepExe
+    } else {
+        Add-Check 'sysprep.exe' '失败' '找不到 sysprep.exe' '确认系统是完整安装的 Windows（不是精简版/PE）'
+    }
+    $genState = Get-RegValueSafe -Path 'HKLM:\SYSTEM\Setup\Status\SysprepStatus' -Name 'GeneralizationState'
+    $genValue = -1
+    if ($null -ne $genState) {
+        try { $genValue = [int]$genState } catch { $genValue = -1 }
+    }
+    if ($genValue -eq 7) {
+        Add-Check 'sysprep 历史状态' '警告' 'GeneralizationState=7（本机已 generalize 过）' '同一镜像最多 3 次 generalize：换干净快照重做，别反复在一台机器上跑'
+    } elseif ($genValue -ge 0) {
+        Add-Check 'sysprep 历史状态' '通过' ('GeneralizationState=' + $genValue)
+    } else {
+        Add-Check 'sysprep 历史状态' '警告' '读不到 SysprepStatus' '手动确认未到 3 次上限；日志在 C:\Windows\System32\Sysprep\Panther'
+    }
+    $cleanupState = Get-RegValueSafe -Path 'HKLM:\SYSTEM\Setup\Status\SysprepStatus' -Name 'CleanupState'
+    $cleanupValue = -1
+    if ($null -ne $cleanupState) {
+        try { $cleanupValue = [int]$cleanupState } catch { $cleanupValue = -1 }
+    }
+    if ($cleanupValue -gt 0 -and $cleanupValue -ne 7) {
+        Add-Check 'sysprep 清理状态' '警告' ('CleanupState=' + $cleanupValue) '上次 sysprep 可能未完成，看 Panther\setuperr.log'
+    }
+
+    # ---- 11. Hyper-V 集成服务（node-agent 靠心跳判就绪）----
+    $ices = $null
+    try { $ices = Get-Service -Name 'vmickvpexchange' -ErrorAction SilentlyContinue } catch { $ices = $null }
+    if ($ices) {
+        Add-Check 'Hyper-V 集成服务（心跳）' '通过' ('vmickvpexchange=' + [string]$ices.Status)
+    } else {
+        Add-Check 'Hyper-V 集成服务（心跳）' '警告' '未检测到 vmickvpexchange' '确认已装 Hyper-V Integration Services，否则预热池等不到心跳'
+    }
+}
+
 # ============================================================
 # 0. 前置信息
 # ============================================================
@@ -383,6 +703,20 @@ if ($DryRun) {
     Write-Host '演练模式：不写注册表、不建用户、不装 agent、不清理、不 sysprep、不写报告。' -ForegroundColor Yellow
 }
 Write-Host '提示：HKCU 项只对当前执行用户生效；建议先建用户+自动登录，重启进游戏用户会话后再执行一次。' -ForegroundColor Yellow
+if ($CheckOnly) {
+    Write-Section 'sysprep 前检查清单（-CheckOnly，只读）'
+    Invoke-SysprepReadinessCheck
+    Write-Host ''
+    Write-Host '检查汇总' -ForegroundColor White
+    Write-Host ('-' * 76) -ForegroundColor DarkGray
+    Write-Host ('通过 {0} 项 / 警告 {1} 项 / 失败 {2} 项' -f $script:CheckPassed, $script:CheckWarnings, $script:CheckFailures) -ForegroundColor White
+    if ($script:CheckFailures -gt 0) {
+        Write-Host '有失败项：按上面的「修复」处理后再 sysprep（sysprep 会把机器变模板，返工成本高）。' -ForegroundColor Red
+        exit 1
+    }
+    Write-Host '自检通过：可以执行 sysprep（会关机，属破坏性操作，记得加 -Confirm）。' -ForegroundColor Green
+    exit 0
+}
 
 # ============================================================
 # 1. 睡眠 / 休眠 / 快速启动
@@ -711,6 +1045,22 @@ if ($SkipCleanup) {
 }
 
 # ============================================================
+# 9.5 sysprep 前检查清单（只读）
+# ============================================================
+
+if ($SkipChecks) {
+    Write-Section 'sysprep 前检查清单'
+    Add-Step -Step 'sysprep 前检查清单' -State '跳过' -Note '指定了 -SkipChecks（不推荐：问题会拖到发布后才暴露）'
+} else {
+    Write-Section 'sysprep 前检查清单（只读）'
+    Invoke-SysprepReadinessCheck
+    Write-Host ('  汇总：通过 {0} 项 / 警告 {1} 项 / 失败 {2} 项' -f $script:CheckPassed, $script:CheckWarnings, $script:CheckFailures) -ForegroundColor Gray
+    if ($script:CheckFailures -gt 0) {
+        Write-Host '  有失败项：-Sysprep 会被拦下；按上面的「修复」处理，或加 -SkipChecks 强制（不推荐）。' -ForegroundColor Yellow
+    }
+}
+
+# ============================================================
 # 10. 可选 sysprep
 # ============================================================
 
@@ -725,6 +1075,8 @@ if ($SkipSysprep) {
     Add-Step -Step '执行 sysprep /generalize' -State '跳过' -Note '指定了 -SkipSysprep'
 } elseif (-not $Sysprep) {
     Add-Step -Step '执行 sysprep /generalize' -State '跳过' -Note '未指定 -Sysprep（黄金镜像通常在发布前再 sysprep）'
+} elseif (-not $SkipChecks -and $script:CheckFailures -gt 0) {
+    Add-Step -Step '执行 sysprep /generalize' -State '失败' -Note ('sysprep 前检查有 ' + $script:CheckFailures + ' 项失败：按清单修复后重跑；确认要跳过检查加 -SkipChecks（不推荐）')
 } elseif ($DryRun) {
     Add-Step -Step '执行 sysprep /generalize' -State '跳过' -Note '演练：不会真的关机'
 } elseif ([string]::IsNullOrWhiteSpace($sysprepPath) -or -not (Test-Path -LiteralPath $sysprepPath)) {
@@ -787,6 +1139,9 @@ $report = [ordered]@{
     finishedAt = (Get-Date).ToString('o')
     result = $resultText
     counts = [ordered]@{ set = $setCount; exists = $existCount; skipped = $skipCount; warned = $warnCount; failed = $failCount }
+    checkCounts = [ordered]@{ passed = $script:CheckPassed; warned = $script:CheckWarnings; failed = $script:CheckFailures }
+    sysprepChecksSkipped = [bool]$SkipChecks
+    checks = @($script:Checks)
     steps = @($script:Steps)
     cleanup = @($script:CleanupEntries)
 }
@@ -823,7 +1178,7 @@ Write-Host '  1. 重启一次，确认没有屏保/锁屏/Game Bar 弹窗，分�
 Write-Host '  2. 用游戏用户登录后再执行一次本脚本（HKCU 项只对当前用户生效）。' -ForegroundColor Gray
 Write-Host '  3. 装游戏、登录一次完成首启更新，再关机固化镜像。' -ForegroundColor Gray
 Write-Host '  4. 若启用了自动登录：部署后把 AutoAdminLogon 置 0 并删除 DefaultPassword，或改用无明文方案。' -ForegroundColor Yellow
-Write-Host '  5. 需要模板化时再加 -Sysprep -Confirm；sysprep 日志在 C:\Windows\System32\Sysprep\Panther。' -ForegroundColor Gray
+Write-Host '  5. 发布前先跑 -CheckOnly 自检（驱动/agent/分辨率/更新/账户），全绿再加 -Sysprep -Confirm；sysprep 日志在 C:\Windows\System32\Sysprep\Panther。' -ForegroundColor Gray
 
 if ($runSysprep) {
     Write-Host ''

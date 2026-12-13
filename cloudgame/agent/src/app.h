@@ -1,7 +1,7 @@
 // 生命周期与线程编排：
 //   WS 收线程（WsClient 内部）→ 信令处理 → 启动/停止媒体
 //   采集线程 → 有界帧队列(3) → 发送线程 → ITransport（UDP 或 WebRTC）
-//   音频线程（WASAPI 回环 → PushAudio）
+//   音频线程（仅 UDP 回退：WASAPI 回环 → PushAudio；WebRTC 由内置 ADM 采集默认录音设备）
 //   统计线程（每 1s 发 stats，3s 发 ping）
 #pragma once
 

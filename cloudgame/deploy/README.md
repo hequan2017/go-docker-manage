@@ -100,8 +100,10 @@ http://127.0.0.1:8090/player/?ws=ws%3A%2F%2F127.0.0.1%3A8443%2Fws&token=<player�
 
 ## 5. 配置与密钥（重要）
 
-控制面和信令都只读 YAML，**不支持环境变量覆盖**，`docker-compose.yml` 里也没有 `environment` 注入配置。
-容器内路径全部写死在两个 `*.container.yaml` 里；改端口/路径/密钥必须改文件后重新构建镜像。
+基础 `docker-compose.yml` 没有 `environment` 注入；用生产覆盖文件
+`docker-compose.tls.yml` 启动时，control/signaling 支持 `CG_JWT_SECRET` / `CG_STREAM_SECRET` /
+`CG_NODE_TOKEN` / `CG_CONTROL_KEY` 与 `CG_ICE_SERVERS` 环境变量（已在该文件透传），
+其余配置仍只读 YAML。改端口/路径等仍须改两个 `*.container.yaml` 后重新构建镜像。
 
 生产上线前必须替换的占位值：
 
@@ -112,11 +114,13 @@ http://127.0.0.1:8090/player/?ws=ws%3A%2F%2F127.0.0.1%3A8443%2Fws&token=<player�
 | `Auth.Secret`（串流令牌） | `signaling.container.yaml` | `dev-stream-secret` | 同上，两处必须相同 |
 | `Auth.ControlKey` | `signaling.container.yaml` | `dev-control-key` | `/api/token`、`/api/ice` 的调用密钥 |
 | `NodeAgent.Token` | `control.container.yaml` | `dev-node-token` | Windows 节点 `X-Node-Token` |
+| `IceServers` | 两个 `*.container.yaml` | Google STUN | 生产用 `CG_ICE_SERVERS` 注入同一份 TURN JSON 数组，无需重建镜像 |
 | `BootstrapAdmin.Password` | `control.container.yaml` | `admin123` | 只在**首次建库**时生效；库已存在不会覆盖密码（见 FAQ） |
 | `Seed.EnableDemo` | `control.container.yaml` | `true` | 生产改 `false` |
 
-约定命名（**当前版本不会读取**，仅用于生产改造时对接 Secret 管理）：
-`CONTROL_JWT_SECRET`、`CONTROL_STREAM_SECRET`、`CONTROL_NODE_TOKEN`、`SIGNALING_AUTH_SECRET`、`SIGNALING_CONTROL_KEY`。
+实际读取的环境变量是 `CG_JWT_SECRET`、`CG_STREAM_SECRET`、`CG_NODE_TOKEN`、`CG_CONTROL_KEY`、
+`CG_ICE_SERVERS`，对应关系见 [../docs/security.md](../docs/security.md)；
+`CG_ICE_SERVERS` 的值、TURN 凭证与校验规则见 [../docs/production.md](../docs/production.md) 6.5。
 
 另外两处要按部署环境调整：
 
@@ -203,15 +207,19 @@ control 没起来或 healthcheck 未通过：`docker compose ... ps`、`logs con
 或直接 `sqlite3 control.db` 更新 `users.password_hash`（bcrypt 哈希）。生产更推荐部署前就把强口令写进配置。
 
 **Q：想改密钥但 compose 的 environment 不生效？**
-当前 control/signaling 不读取环境变量。改 `control.container.yaml` / `signaling.container.yaml` 后
+确认是用 `docker-compose.tls.yml` 覆盖文件启动并已在同一 shell `export`（基础 `docker-compose.yml` 不注入 environment）。
+没接环境变量的配置项仍需改 `control.container.yaml` / `signaling.container.yaml` 后
 `up -d --build` 重建镜像（配置是 COPY 进镜像的，不是挂载）。
 
 ## 10. 生产安全清单
+
+> 完整的公网化步骤（域名、证书、443 终止、wss 改造、TURN 部署与验证命令）
+> 见 [../docs/production.md](../docs/production.md)，本清单只是要点速查。
 
 1. 替换第 5 节所有密钥，控制面与信令的共享密钥保持一致。
 2. 前置反向代理终止 TLS：8181/8090 用 https，8443 用 `wss://`，并同步改 `Signaling.BaseURL`。
 3. 收敛 `CORS.AllowedOrigins` 与 `signaling.container.yaml` 的 `AllowedOrigins` 到实际域名。
 4. `Seed.EnableDemo: false`；把 `admin` 默认密码换成强口令（首次建库前改配置，库已存在需重建或改库）。
 5. 不要把 8090/8443/8181 直接暴露到公网；只暴露反代端口。
-6. 自建 TURN（`IceServers`）替代公共 STUN，跨网/弱网才稳定。
+6. 自建 TURN，用 `CG_ICE_SERVERS` 给 control/signaling 注入同一份 `IceServers`，跨网/弱网才稳定。
 7. 定期备份 `cloudgame-control-data` 卷。

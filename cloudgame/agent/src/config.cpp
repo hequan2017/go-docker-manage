@@ -52,6 +52,7 @@ std::string Usage() {
       "  --fps <n>           目标帧率，默认 60\n"
       "  --bitrate <kbps>    目标码率，默认 15000\n"
       "  --fps-limit <n>     采集/入队帧率上限，默认等于 --fps（GPU 吃紧时降档用）\n"
+      "  --no-cursor         不合成鼠标光标（默认合成；GPU 零拷贝路径本来就不合成）\n"
       "\n"
       "传输:\n"
       "  --transport <mode>  webrtc（默认，需编译时带 WebRTC）或 udp（bring-up 回退）\n"
@@ -114,6 +115,10 @@ ParseResult ParseArgs(int argc, char** argv, Config* config, std::string* error)
     }
     if (arg == "--no-input") {
       c.input = false;
+      continue;
+    }
+    if (arg == "--no-cursor") {
+      c.cursor = false;
       continue;
     }
     if (arg == "--zero-copy") {

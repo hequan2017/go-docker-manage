@@ -1,17 +1,21 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
-import { asList } from '../utils/data'
+import { asPage } from '../utils/data'
 import { formatDateTime, money, signedMoney } from '../utils/format'
 
 const loading = ref(false)
 const orders = ref([])
 const loadError = ref('')
-const limit = ref(100)
 const keyword = ref('')
+// 服务端分页：page 从 1 开始，默认 20/页；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let keywordTimer = null
+let loadSeq = 0
 
 // 控制面 /api/admin/orders 只返回会话扣费（type=consume）流水，字段固定为：
 // id / userId / username / sessionId / sessionNo / amountCents / balanceAfterCents / remark / createdAt。
@@ -40,22 +44,10 @@ function normalizeOrder(order) {
 
 const normalized = computed(() => orders.value.map(normalizeOrder))
 
-const filtered = computed(() => {
-  const key = keyword.value.trim().toLowerCase()
-  if (!key) return normalized.value
-  return normalized.value.filter((item) => {
-    const haystack = [item.no, item.user, item.session, item.remark]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-    return haystack.includes(key)
-  })
-})
-
 const summary = computed(() => {
   let consumeCents = 0
-  for (const item of filtered.value) consumeCents += Math.abs(item.amountCents)
-  return { rows: filtered.value.length, consumeCents }
+  for (const item of normalized.value) consumeCents += Math.abs(item.amountCents)
+  return { rows: normalized.value.length, total: paging.total, consumeCents }
 })
 
 function amountClass(amount) {
@@ -63,20 +55,57 @@ function amountClass(amount) {
 }
 
 async function load() {
-  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    orders.value = asList(await adminApi.orders(limit.value))
+    const params = { page: paging.page, pageSize: paging.pageSize }
+    const key = keyword.value.trim()
+    if (key) params.keyword = key
+    const data = await adminApi.orders(params)
+    if (seq !== loadSeq) return
+    const page = asPage(data, paging.pageSize)
+    orders.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
   } catch (error) {
     // 提示由 axios 拦截器统一处理
-    loadError.value = '计费流水加载失败：' + (error.bizMessage || '未知错误')
+    if (seq === loadSeq) loadError.value = '计费流水加载失败：' + (error.bizMessage || '未知错误')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
+function reloadFromFirstPage() {
+  paging.page = 1
+  load()
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  load()
+}
+
+// 关键字输入做 300ms 防抖；筛选变化后回到第 1 页重新查 total。
+watch(keyword, () => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(reloadFromFirstPage, 300)
+})
+
 onMounted(load)
+
+onBeforeUnmount(() => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+})
 </script>
 
 <template>
@@ -86,11 +115,6 @@ onMounted(load)
       subtitle="控制面只记录会话扣费流水（type=consume）；金额单位为分，页面统一按元展示两位小数"
     >
       <template #actions>
-        <el-select v-model="limit" class="limit-select" @change="load">
-          <el-option :value="50" label="最近 50 条" />
-          <el-option :value="100" label="最近 100 条" />
-          <el-option :value="200" label="最近 200 条" />
-        </el-select>
         <el-button :loading="loading" @click="load">
           <AppIcon name="refresh" :size="16" />
           <span class="btn-text">刷新</span>
@@ -108,12 +132,13 @@ onMounted(load)
           </template>
         </el-input>
         <span class="muted small">
-          当前 {{ summary.rows }} 条 · 扣费合计 {{ money(summary.consumeCents) }}
+          共 {{ summary.total }} 条 · 本页 {{ summary.rows }} 条 · 扣费合计
+          {{ money(summary.consumeCents) }}
         </span>
         <div class="spacer" />
       </div>
 
-      <el-table v-loading="loading" :data="filtered" style="width: 100%">
+      <el-table v-loading="loading" :data="normalized" style="width: 100%">
         <el-table-column label="时间" min-width="160">
           <template #default="{ row }">
             {{ formatDateTime(row.time, true) }}
@@ -151,9 +176,22 @@ onMounted(load)
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty description="暂无计费流水" :image-size="80" />
+          <el-empty
+            :description="keyword.trim() ? '当前关键字没有匹配流水' : '暂无计费流水'"
+            :image-size="80"
+          />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
   </div>
 </template>
@@ -165,10 +203,6 @@ onMounted(load)
 
 .search-input {
   width: 300px;
-}
-
-.limit-select {
-  width: 132px;
 }
 
 @media (max-width: 720px) {

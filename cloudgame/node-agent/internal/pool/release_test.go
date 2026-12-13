@@ -131,6 +131,121 @@ func TestReleaseDuringCreateKeepsVMPooled(t *testing.T) {
 	}
 }
 
+// TestReleaseBySessionAllocated 控制面分配超时拿不到 vmName 时，按 sessionId 找到 allocated 实例并释放回池。
+func TestReleaseBySessionAllocated(t *testing.T) {
+	tp := newTestPool(t, 1, 1)
+	alloc, err := tp.pool.Allocate(context.Background(), "s1", "win11-base", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := tp.pool.ReleaseBySession(context.Background(), "s1", true)
+	if err != nil {
+		t.Fatalf("按会话释放失败: %v", err)
+	}
+	if result.Action != "soft_reset" || result.Accepted {
+		t.Fatalf("allocated 实例应同步软重置: %#v", result)
+	}
+	if result.VM.Name != alloc.VM.Name || result.VM.State != StateReady || result.VM.SessionID != "" {
+		t.Fatalf("释放后状态错误: %#v", result.VM)
+	}
+	if _, _, soft, _, _ := tp.backend.counts(); soft != 1 {
+		t.Fatalf("应只软重置一次，soft=%d", soft)
+	}
+	// 幂等：实例已回池且解除绑定，再次按同一会话释放应返回 404 语义的 ErrVMNotFound。
+	if _, err := tp.pool.ReleaseBySession(context.Background(), "s1", true); !errors.Is(err, ErrVMNotFound) {
+		t.Fatalf("重复按会话释放应返回 ErrVMNotFound，实际 %v", err)
+	}
+}
+
+// TestReleaseBySessionCreating 冷启动排队期间按会话释放：解除绑定，创建完成后回 ready。
+func TestReleaseBySessionCreating(t *testing.T) {
+	backend := newFakeBackend()
+	gate := make(chan struct{})
+	backend.setCreateWait(gate)
+	tp := newTestPoolWith(t, 0, 1, nil, backend)
+
+	alloc, err := tp.pool.Allocate(context.Background(), "s1", "win11-base", "default")
+	if err != nil || !alloc.Queued || alloc.VM.State != StateCreating {
+		t.Fatalf("池空应返回 creating 排队: %#v %v", alloc, err)
+	}
+	result, err := tp.pool.ReleaseBySession(context.Background(), "s1", true)
+	if err != nil {
+		t.Fatalf("创建中按会话释放失败: %v", err)
+	}
+	if result.Action != "cancel_create" || !result.Accepted {
+		t.Fatalf("创建中应按会话解除绑定: %#v", result)
+	}
+	close(gate)
+	waitFor(t, 3*time.Second, func() bool {
+		got, ok := tp.pool.Get(alloc.VM.Name)
+		return ok && got.State == StateReady && got.SessionID == ""
+	}, "按会话释放后实例未回到 ready")
+	if stats := tp.pool.Stats(); stats.Allocated != 0 || stats.Ready != 1 {
+		t.Fatalf("释放后不应残留 allocated: %#v", stats)
+	}
+}
+
+// TestReleaseBySessionReadyNoop 实例已回池（哪怕残留 sessionId）时按会话释放是空操作，不能再重置。
+func TestReleaseBySessionReadyNoop(t *testing.T) {
+	tp := newTestPool(t, 1, 1)
+	vm := tp.pool.List()[0]
+	tp.pool.mu.Lock()
+	tp.pool.vms[vm.Name].SessionID = "stale-session"
+	tp.pool.mu.Unlock()
+
+	result, err := tp.pool.ReleaseBySession(context.Background(), "stale-session", true)
+	if err != nil {
+		t.Fatalf("已 ready 实例按会话释放失败: %v", err)
+	}
+	if result.Action != "noop" || result.Accepted {
+		t.Fatalf("已 ready 应返回 noop: %#v", result)
+	}
+	if _, _, soft, _, _ := tp.backend.counts(); soft != 0 {
+		t.Fatalf("noop 不应触发软重置，soft=%d", soft)
+	}
+	if got, ok := tp.pool.Get(vm.Name); !ok || got.State != StateReady {
+		t.Fatalf("noop 后实例状态不应变化: %#v", got)
+	}
+}
+
+// TestReleaseBySessionNotFound 没有绑定该会话的实例（或 sessionId 非法）时返回可判别的错误。
+func TestReleaseBySessionNotFound(t *testing.T) {
+	tp := newTestPool(t, 1, 1)
+	if _, err := tp.pool.ReleaseBySession(context.Background(), "missing-session", true); !errors.Is(err, ErrVMNotFound) {
+		t.Fatalf("未绑定的会话应返回 ErrVMNotFound，实际 %v", err)
+	}
+	if _, err := tp.pool.ReleaseBySession(context.Background(), "  ", true); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("空 sessionId 应返回 ErrInvalidArgument，实际 %v", err)
+	}
+	if stats := tp.pool.Stats(); stats.Ready != 1 || stats.Allocated != 0 {
+		t.Fatalf("未命中的释放不应改变池状态: %#v", stats)
+	}
+}
+
+// TestReleaseBySessionResetFalseDestroys reset=false 时按会话直接丢弃重建，与按名释放语义一致。
+func TestReleaseBySessionResetFalseDestroys(t *testing.T) {
+	tp := newTestPool(t, 1, 2)
+	alloc, err := tp.pool.Allocate(context.Background(), "s1", "win11-base", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := tp.pool.ReleaseBySession(context.Background(), "s1", false)
+	if err != nil {
+		t.Fatalf("reset=false 按会话释放失败: %v", err)
+	}
+	if result.Action != "destroy" || !result.Accepted {
+		t.Fatalf("reset=false 应销毁: %#v", result)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		for _, vm := range tp.pool.List() {
+			if vm.Name == alloc.VM.Name {
+				return false
+			}
+		}
+		return tp.pool.Stats().Ready == 1
+	}, "reset=false 后旧实例未销毁或预热未补齐")
+}
+
 // TestCloseCancelsInflightCreate 验证 Close 会取消后台创建，
 // 避免服务停止时被命令超时拖住并遗留 pool.json.lock。
 func TestCloseCancelsInflightCreate(t *testing.T) {

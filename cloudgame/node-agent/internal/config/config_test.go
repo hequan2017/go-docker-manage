@@ -63,12 +63,32 @@ func TestNormalizeDefaults(t *testing.T) {
 	if c.GuestCredentialConfigured() {
 		t.Fatalf("默认不应配置 guest 凭据")
 	}
+	if c.TaskEnabled == nil || !*c.TaskEnabled {
+		t.Fatalf("TaskEnabled 默认应为 true")
+	}
+	if c.TaskPollSeconds != 5 {
+		t.Fatalf("TaskPollSeconds 默认值错误: %d", c.TaskPollSeconds)
+	}
 
 	if err := c.Normalize(); err != nil {
 		t.Fatalf("重复 Normalize 失败: %v", err)
 	}
 	if *c.PrewarmCount != 2 || len(c.Pools) != 1 {
 		t.Fatalf("重复 Normalize 不应改变默认值: prewarm=%d pools=%d", *c.PrewarmCount, len(c.Pools))
+	}
+}
+
+func TestNormalizeTaskDisabled(t *testing.T) {
+	c := baseConfig(t)
+	c.TaskEnabled = boolPtr(false)
+	if err := c.Normalize(); err != nil {
+		t.Fatalf("Normalize 失败: %v", err)
+	}
+	if c.TaskEnabled == nil || *c.TaskEnabled {
+		t.Fatalf("显式 TaskEnabled=false 应保留: %#v", c.TaskEnabled)
+	}
+	if c.TaskPollSeconds != 5 {
+		t.Fatalf("TaskPollSeconds 默认值错误: %d", c.TaskPollSeconds)
 	}
 }
 
@@ -100,6 +120,8 @@ func TestNormalizeValidation(t *testing.T) {
 		{"bad listen port", func(c *Config) { c.ListenOn = "127.0.0.1:0" }, "ListenOn"},
 		{"listen port out of range", func(c *Config) { c.ListenOn = "127.0.0.1:70000" }, "ListenOn"},
 		{"public listen without token", func(c *Config) { c.ListenOn = "0.0.0.0:18093" }, "APIToken"},
+		{"bad task poll seconds", func(c *Config) { c.TaskPollSeconds = 301 }, "TaskPollSeconds"},
+		{"negative task poll seconds", func(c *Config) { c.TaskPollSeconds = -1 }, "TaskPollSeconds"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

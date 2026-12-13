@@ -1,0 +1,158 @@
+# 云游戏生产化（TLS / WSS / TURN）增量编排。
+#
+# 定位：**覆盖文件**，不是替代品。cloudgame/deploy/docker-compose.yml 保持原样不动，
+# 本文件在它之上做三件事：
+#   1. 新增 edge：nginx 终结 443（80 跳 443），把 /ws、/api/、/player/、/ 分发给对应服务；
+#   2. 收回 control / signaling / admin-web 的宿主机端口，只在 cloudgame-net 内可达；
+#   3. 新增 coturn（profile turn，可选）：TURN 3478/udp+tcp、5349 TLS（有证书才开）。
+#
+# 为什么必须加 nginx：signaling 只监听明文 HTTP/WS，代码里没有 TLS 支持
+# （见 app/signaling/internal/handler）。TLS 只能在 nginx 终结，客户端改用 wss://<域名>/ws。
+#
+# 校验语法（不需要 Docker daemon）：
+#   docker compose -f cloudgame/deploy/docker-compose.yml \
+#                  -f cloudgame/deploy/docker-compose.tls.yml config
+# 只起 TLS 入口：
+#   docker compose -f cloudgame/deploy/docker-compose.yml \
+#                  -f cloudgame/deploy/docker-compose.tls.yml --profile tls up -d
+# 再加上 TURN：
+#   ... --profile tls --profile turn up -d
+#
+# 所有可调项都是环境变量（带默认值），可直接 export，或在本目录放 .env。
+# 完整说明见 cloudgame/docs/production.md。
+
+name: cloudgame
+
+services:
+  # ---------- TLS 入口：唯一对公网暴露的 HTTP(S) 端口 ----------
+  edge:
+    profiles: ["tls"]
+    image: nginx:1.27-alpine
+    container_name: cloudgame-edge
+    restart: unless-stopped
+    depends_on:
+      control:
+        # 控制面健康后再开入口，避免首个请求就是 502
+        condition: service_healthy
+      signaling:
+        condition: service_started
+      admin-web:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      # 站点配置（WebSocket 升级头、/ws、/api/、/player/、SPA）
+      - ./nginx-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      # 证书目录：fullchain.pem + privkey.pem 必须存在，否则 nginx 起不来。
+      # 默认用本目录的 certs/；证书放在别处时改 CG_CERT_DIR。
+      - ${CG_CERT_DIR:-./certs}:/etc/nginx/certs:ro
+      # 播放页静态资源直接由入口托管，不经过 control，省一跳
+      - ../web-player:/usr/share/nginx/html/player:ro
+      # 用 certbot --webroot 续期时取消注释（同时确保 certs 目录是软链/实体）：
+      # - ${CG_ACME_DIR:-./acme}:/var/www/certbot:ro
+    networks:
+      - cloudgame
+    healthcheck:
+      # 打 80 上的 stub_status（仅 127.0.0.1 可访问）：
+      # 不依赖证书与后端服务，容器一起来就能探活；后端故障由 /api/health 的外部监控发现。
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-status"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    stop_grace_period: 10s
+
+  # ---------- 收回控制面端口：只在内网可达 ----------
+  # !reset 清空基础编排里的 ports（Compose 2.24+ 支持，否则会把两个端口映射叠加）。
+  # 需要临时直连调试时：docker compose exec 进容器，或在 cloudgame-net 里起个 curl 容器。
+  control:
+    ports: !reset []
+    environment:
+      # 控制面支持这些环境变量覆盖 YAML（见 cloudgame/control/internal/config）。
+      # CG_ENV=production 时若密钥仍是仓库默认值，进程会直接退出——这是有意为之。
+      # CG_ICE_SERVERS 用 JSON 数组下发 TURN，必须与 signaling 配同一份；空 = 用 YAML 默认值。
+      CG_ENV: ${CG_ENV:-}
+      CG_JWT_SECRET: ${CG_JWT_SECRET:-}
+      CG_STREAM_SECRET: ${CG_STREAM_SECRET:-}
+      CG_NODE_TOKEN: ${CG_NODE_TOKEN:-}
+      CG_ICE_SERVERS: ${CG_ICE_SERVERS:-}
+
+  signaling:
+    ports: !reset []
+    environment:
+      # 与控制面共用同一个 CG_STREAM_SECRET，不一致的表现是所有播放端 401。
+      # CG_ICE_SERVERS 必须与 control 完全一致，ready 与 /api/ice 都读取它。
+      CG_ENV: ${CG_ENV:-}
+      CG_STREAM_SECRET: ${CG_STREAM_SECRET:-}
+      CG_CONTROL_KEY: ${CG_CONTROL_KEY:-}
+      CG_ICE_SERVERS: ${CG_ICE_SERVERS:-}
+
+  admin-web:
+    ports: !reset []
+    # 后台不再直接对外，统一走 edge 的 /。admin-web 内部仍把 /api 反代到 control，
+    # 但浏览器在 edge 上命中的是 ^~ /api/，不会走这一跳。
+
+  # ---------- TURN 中继（可选） ----------
+  # 只在跨网/弱网/对称 NAT 场景需要；同一局域网直连时不必开。
+  # 生产建议把 TURN 独立部署到有独立公网 IP 的机器（带宽与延迟都更可控），
+  # 那时用 cloudgame/deploy/coturn/README.md 里的独立启动方式。
+  coturn:
+    profiles: ["turn"]
+    image: coturn/coturn:4.6.2
+    container_name: cloudgame-coturn
+    restart: unless-stopped
+    # 用自带的入口脚本把环境变量拼成 turnserver 配置：
+    # coturn 配置文件本身不支持变量替换，直接在 conf 里写密钥就得进版本库。
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    environment:
+      TURN_REALM: ${TURN_REALM:-cloudgame}
+      # 长期凭证模式（默认）：control/signaling 的 IceServers 里填同一组 username/credential
+      TURN_USER: ${TURN_USER:-cloudgame}
+      TURN_PASSWORD: ${TURN_PASSWORD:-change-me-turn-password}
+      # 临时凭证模式（可选）：填了 TURN_SECRET 就切换成 static-auth-secret（TURN REST API），
+      # 此时 TURN_USER/TURN_PASSWORD 不生效，凭证要由控制面按 HMAC 现算。
+      TURN_SECRET: ${TURN_SECRET:-}
+      # 公网/云主机：容器在 bridge 后面，必须告诉 coturn 对外的 IP，
+      # 否则 XOR-RELAYED-ADDRESS 下发的是容器内网地址，客户端连不上。
+      # 宿主机直接持有公网 IP（host 网络/独立部署）时留空。
+      TURN_EXTERNAL_IP: ${TURN_EXTERNAL_IP:-}
+      # 中继端口范围：必须与下面的 ports 保持一致
+      TURN_MIN_PORT: ${TURN_MIN_PORT:-49160}
+      TURN_MAX_PORT: ${TURN_MAX_PORT:-49200}
+      # 全局分配上限，留空 = 自动取端口数（MAX-MIN+1），一般不用改
+      TURN_TOTAL_QUOTA: ${TURN_TOTAL_QUOTA:-}
+      # 单会话 / 全局带宽上限，单位 bytes/s（0 = 不限制）。
+      # 1080p60 一局约 10~20 Mbps，双向 ×2，按并发数估算后填，详见 production.md。
+      TURN_MAX_BPS: ${TURN_MAX_BPS:-0}
+      TURN_BPS_CAPACITY: ${TURN_BPS_CAPACITY:-0}
+      # 额外命令行参数（空格分隔），会覆盖配置文件里的同名项
+      TURN_EXTRA_ARGS: ${TURN_EXTRA_ARGS:-}
+    ports:
+      # STUN/TURN 明文：UDP 是主用，TCP 给封 UDP 的网络兜底
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      # TURN over TLS（可选）：证书不存在时入口脚本会关掉 TLS 监听，
+      # 这两个端口映射留着也不会报错，只是没人监听。
+      - "5349:5349/tcp"
+      - "5349:5349/udp"
+      # 中继端口段：必须与 TURN_MIN_PORT/TURN_MAX_PORT 一致，且防火墙整段放通
+      - "${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49200}:${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49200}/udp"
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./coturn/entrypoint.sh:/entrypoint.sh:ro
+      # 5349 用；放 turn.crt + turn.key（可选 turn.ca.crt）即可自动启用
+      - ${CG_TURN_CERT_DIR:-./coturn/certs}:/etc/coturn/certs:ro
+    networks:
+      - cloudgame
+    healthcheck:
+      # coturn 镜像里没有 curl/nc，做不了有意义的端口探测；TURN 的通断
+      # 由生产监控用 turnutils_stunclient 从外部判定（见 production.md 第 8 节）。
+      # 这里显式关掉，避免容器被误标 unhealthy。
+      disable: true
+    stop_grace_period: 10s
+
+networks:
+  cloudgame:
+    name: cloudgame-net
+    external: false

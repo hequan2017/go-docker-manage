@@ -96,7 +96,12 @@ prepaidCents,billedCents,usedSeconds,startedAt,endedAt,lastHeartbeatAt,lastError
 | GET | /api/admin/orders?limit= | 计费流水（会话扣费） |
 
 `node`：`{id,name,region,host,agentPort,status,capacity,activeSessions,gpuModel,gpuCount,lastHeartbeatAt}`，
-另返回 `agentKey`、`agentUrl`、`reportedActiveSessions`（node-agent 心跳上报值，仅对账展示，不参与调度）。
+另返回 `agentKey`、`agentUrl`、`reportedActiveSessions`（node-agent 心跳上报值，仅对账展示，不参与调度）、
+`hasAgentToken`（是否已配置独立节点令牌）。
+
+- `agentToken` 为 write-only：创建/更新节点时传非空值即设置/重置；省略或空字符串表示不修改；
+  清除需显式传 `clearAgentToken: true`；同一令牌不能配置给多个节点（409）。
+  任何响应都不返回令牌明文或 `agent_token_hash`。
 
 - 删除节点：仍有进行中会话（或 `activeSessions>0`）返回 409；仍有 pending/running 部署任务也返回 409，
   避免留下永远无人领取的幽灵任务。

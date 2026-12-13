@@ -43,7 +43,10 @@ func main() {
 	// 先清洗文件配置，再用环境变量覆盖，最后校验必填密钥：
 	// 这样只通过 CG_STREAM_SECRET/CG_CONTROL_KEY 注入的部署也能启动。
 	c.Normalize()
-	applyEnvOverrides(&c)
+	if err := applyEnvOverrides(&c); err != nil {
+		fmt.Fprintf(os.Stderr, "signaling 配置错误: %v\n", err)
+		os.Exit(1)
+	}
 
 	if err := c.Check(); err != nil {
 		fmt.Fprintf(os.Stderr, "signaling 配置错误: %v\n", err)
@@ -97,9 +100,10 @@ func main() {
 	logx.Infof("[signaling] 已退出")
 }
 
-// applyEnvOverrides 允许用环境变量注入密钥，避免把它们写进仓库配置。
+// applyEnvOverrides 允许用环境变量注入密钥与 ICE 列表，避免把它们写进仓库配置。
 // 生产至少设置 CG_STREAM_SECRET 与 CG_CONTROL_KEY；CG_ENV=production 时拒绝仓库默认值。
-func applyEnvOverrides(c *config.Config) {
+// CG_ICE_SERVERS 为空表示不覆盖 YAML；非空时按 JSON 数组解析，非法值返回错误由 main 退出。
+func applyEnvOverrides(c *config.Config) error {
 	if v := strings.TrimSpace(os.Getenv("CG_STREAM_SECRET")); v != "" {
 		c.Auth.Secret = v
 	}
@@ -107,10 +111,18 @@ func applyEnvOverrides(c *config.Config) {
 		c.Auth.ControlKey = v
 	}
 	if os.Getenv("CG_ENV") == "production" && (c.Auth.Secret == "dev-stream-secret" || c.Auth.ControlKey == "dev-control-key") {
-		fmt.Fprintln(os.Stderr, "signaling 配置错误：生产环境不允许使用仓库默认密钥，请设置 CG_STREAM_SECRET/CG_CONTROL_KEY")
-		os.Exit(1)
+		return errors.New("生产环境不允许使用仓库默认密钥，请设置 CG_STREAM_SECRET/CG_CONTROL_KEY")
 	}
 	if c.Auth.Secret == "dev-stream-secret" {
 		logx.Errorf("[signaling] 正在使用开发默认 Auth.Secret，生产环境请通过 CG_STREAM_SECRET 注入")
 	}
+	// ICE 列表用 JSON 数组注入，覆盖后 ready 消息与 /api/ice 都下发同一份配置。
+	if raw := strings.TrimSpace(os.Getenv(config.EnvIceServers)); raw != "" {
+		servers, err := config.ParseIceServersEnv(raw)
+		if err != nil {
+			return err
+		}
+		c.IceServers = servers
+	}
+	return nil
 }

@@ -402,18 +402,17 @@ cd cloudgame/deploy && docker compose up -d --build
 | Windows GPU-P/Hyper-V | 脚本通过语法检查；**未实机** |
 | 端到端时延/4K144 | 需 Windows 真机校准 |
 | 组件复检 | 8 个组件逐功能复检，报告见 [docs/audit](cloudgame/docs/audit/README.md) |
+| CI | Go/后台/macOS/Windows MSVC 四 job，见 [docs/ci.md](cloudgame/docs/ci.md) |
 
 ---
 
 ## 9. 已知限制与路线图
 
-- **WebRTC 音频（P0）**：agent 的 AudioTrackSink 未注册，PCM 没有进入 WebRTC，游戏声音暂不通；UDP 回退音频可用。
-  修复需自定义 AudioDeviceModule，或节点安装虚拟声卡（VB-Cable）把系统声路由到采集设备。
+- **WebRTC 音频**：已改为标准 AudioSource/AudioTrack + libwebrtc 内置 ADM；节点需安装 VB-Cable，
+  把游戏输出路由到 CABLE Input、CABLE Output 设为默认录音/通信设备。Windows 实机未验证。
 - **零拷贝**：D3D11→CUDA→NVENC 未接；当前编码前有回读。
-- **节点身份**：节点令牌仍是全局共享，建议每节点独立 token。
-- **部署执行**：镜像/任务管理已就绪，node-agent 自动执行重装未接。
 - **agent 令牌**：launch 通过 argv 传入，guest 内可见；建议改文件/一次性握手。
-- **光标/手柄**：桌面光标合成、ViGEmBus 手柄未做。
+- **光标/手柄**：桌面光标已合成（CPU 路径）；ViGEmBus 手柄未做。
 - **Windows 实编**：libwebrtc M120 接口、NVENC、DXGI 需真机确认。
 - **多副本**：SQLite 单机单写，生产换 PG/MySQL。
 
@@ -435,6 +434,8 @@ cd cloudgame/deploy && docker compose up -d --build
 | [PC Farm](cloudgame/docs/pc-farm.md) | 镜像分层与重装 |
 | [安全上线](cloudgame/docs/security.md) | 密钥/网络/检查清单 |
 | [组件复检](cloudgame/docs/audit/README.md) | 8 份逐功能复检报告与剩余风险 |
+| [生产化上线](cloudgame/docs/production.md) | 域名/TLS/wss/TURN/防火墙 |
+| [CI](cloudgame/docs/ci.md) | 四个 job 与 Windows 构建边界 |
 | [Go 审查](cloudgame/docs/go-review.md) · [C++ 审查](cloudgame/docs/cpp-review.md) | 两份审查报告 |
 
 ---

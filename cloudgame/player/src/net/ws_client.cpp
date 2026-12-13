@@ -256,6 +256,8 @@ void WsClient::ThreadMain() {
     }
 
     connected_.store(true);
+    // 新连接建立后清掉上一次遗留的“本地请求重连”标记，避免刚连上就立刻又被断开。
+    force_reconnect_.store(false);
     connect_count_.fetch_add(1);
     CG_LOG_INFO("WS 已连接：%s", url_.c_str());
     if (callbacks_.on_connected) callbacks_.on_connected();
@@ -434,6 +436,12 @@ void WsClient::ReadLoop(int* code, std::string* reason) {
   uint8_t message_opcode = 0;
 
   while (!stop_.load()) {
+    if (force_reconnect_.exchange(false)) {
+      // 上层要求主动重连：返回一个可恢复的关闭码，ThreadMain 会走正常的退避重连流程。
+      *code = 1000;
+      *reason = "本地请求重连";
+      return;
+    }
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(handle, &readable);

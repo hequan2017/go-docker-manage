@@ -108,9 +108,16 @@ type Config struct {
 	LaunchTimeoutSeconds int `json:",optional"`
 	// ControlURL 控制面地址，例如 http://10.0.0.5:8090；为空则关闭心跳上报。
 	ControlURL string `json:",optional"`
-	// Token 调控制面心跳接口时携带的 Bearer Token，可为空。
+	// Token 该节点独立令牌：调控制面心跳接口时携带 Bearer，每台节点必须不同，
+	// 并与管理端节点 agentToken 一致；为空关闭心跳鉴权会失败。
 	Token string `json:",optional"`
-	// APIToken 入站管理接口共享令牌；非空时 /api/* 需要 Authorization: Bearer <token>。
+	// TaskEnabled 是否轮询控制面部署任务（reset/reinstall/update），默认 true。
+	// 只有 ControlURL 与 Token 都非空时才真正启动轮询，否则记录日志后关闭。
+	TaskEnabled *bool `json:",optional"`
+	// TaskPollSeconds 部署任务空闲轮询间隔秒数，默认 5；领取失败时按 5s→30s 退避。
+	TaskPollSeconds int `json:",optional"`
+	// APIToken 入站管理接口共享令牌（控制面调用时携带，对应 control 的 NodeAgent.Token）；
+	// 非空时 /api/* 需要 Authorization: Bearer <token>。与节点 Token 是两枚不同的令牌。
 	APIToken string `json:",optional"`
 	// PowerShellPath PowerShell 可执行文件路径，默认 powershell.exe。
 	PowerShellPath string `json:",optional"`
@@ -309,6 +316,16 @@ func (c *Config) Normalize() error {
 	}
 	if c.HeartbeatSeconds < 5 || c.HeartbeatSeconds > 300 {
 		return fmt.Errorf("配置项 HeartbeatSeconds 必须在 5-300 之间，当前为 %d", c.HeartbeatSeconds)
+	}
+	if c.TaskEnabled == nil {
+		v := true
+		c.TaskEnabled = &v
+	}
+	if c.TaskPollSeconds == 0 {
+		c.TaskPollSeconds = 5
+	}
+	if c.TaskPollSeconds < 1 || c.TaskPollSeconds > 300 {
+		return fmt.Errorf("配置项 TaskPollSeconds 必须在 1-300 之间，当前为 %d", c.TaskPollSeconds)
 	}
 
 	c.ControlURL = strings.TrimSpace(c.ControlURL)

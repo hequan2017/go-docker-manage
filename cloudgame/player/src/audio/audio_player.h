@@ -56,7 +56,7 @@ class AudioPlayer {
   void DecodePending();
   void PumpWasapi();
 
-  size_t RingFree() const { return ring_.size() - ring_size_; }
+  size_t RingFree() const { return ring_.size() - ring_size_.load(); }
   size_t RingWrite(const int16_t* data, size_t samples);
   size_t RingRead(int16_t* data, size_t samples);
 
@@ -79,7 +79,8 @@ class AudioPlayer {
   std::vector<int16_t> ring_;  // 200ms 立体声 int16
   size_t ring_read_ = 0;
   size_t ring_write_ = 0;
-  size_t ring_size_ = 0;
+  // 由音频线程写、主线程 Snapshot 读：必须原子，否则叠层可能读到半更新的缓冲深度。
+  std::atomic<size_t> ring_size_{0};
   uint32_t wasapi_buffer_frames_ = 0;
   std::string device_name_;
   std::string format_description_;

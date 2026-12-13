@@ -110,6 +110,7 @@ set(CG_AGENT_SOURCES
   src/net/udp_sender.cpp
   src/capture/frame_queue.cpp
   src/capture/dxgi_capture.cpp
+  src/capture/cursor_compose.cpp
   src/encode/nvenc_core.cpp
   src/audio/wasapi_loopback.cpp
   src/audio/opus_encoder.cpp

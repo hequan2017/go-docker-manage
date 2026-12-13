@@ -11,12 +11,12 @@
 | Windows 登录端 | [client-win.md](client-win.md) | 修复 P0 心跳参数缺失、建会话 10s 超时；六档画质、错误映射、UI 148 项冒烟 |
 | macOS 登录端 | [client-mac.md](client-mac.md) | 修复 P0 数字 id 当 sessionNo 导致 4004；swift build + 真实 signaling 通过 |
 | Web 播放器 | [web-player.md](web-player.md) | DataChannel 提前到 answer 前、连续 offer 接管、失焦释放输入、1MiB SDP 实测 |
-| 实例 agent | [agent.md](agent.md) | 6 个编译级/逻辑问题（std::min、RTCError 可变参、source 未 live、重入房不重发 offer、码率不生效、stats 恒 0）；**音频 sink 未接（P0）** |
+| 实例 agent | [agent.md](agent.md) | 6 个编译级/逻辑问题；音频已切标准 AudioTrack+ADM（需 VB-Cable，待实机验证） |
 | 播放端 | [player.md](player.md) | H264 answer 能力、ICE 代际、软解回退、输入重复/除零、控制面心跳；**新增 --control/--control-token/--session-id** |
 
 ## 复检后仍需处理
 
-- **WebRTC 音频**：agent 的 AudioTrackSink 未注册，PCM 未进入 WebRTC；需自定义 AudioDeviceModule 或虚拟声卡方案。
+- **WebRTC 音频**：已改用标准 AudioSource/AudioTrack + 内置 ADM，节点需 VB-Cable 路由系统声；Windows 实机未验证。
 - **Windows 实编**：libwebrtc M120 头文件/链接、NVENC/DXGI/WASAPI 需真机确认。
 - **节点身份**：节点令牌仍全局共享。
 - **部署执行**：node-agent 尚未轮询并执行部署任务。

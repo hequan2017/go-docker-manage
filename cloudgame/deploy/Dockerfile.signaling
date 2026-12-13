@@ -8,7 +8,8 @@
 #   /app/signaling                   信令二进制（WebSocket 中继）
 #   /app/etc/signaling.yaml          容器专用配置（源文件 signaling.container.yaml）
 #
-# 说明：signaling 只读 YAML，不支持环境变量覆盖；端口与密钥都写死在容器配置里。
+# 说明：端口写死在容器配置里；密钥与 IceServers 可用 CG_STREAM_SECRET /
+# CG_CONTROL_KEY / CG_ICE_SERVERS 环境变量覆盖，其余配置仍需改文件后重新构建镜像。
 # 房间状态保存在进程内存，单副本运行，重启会断开在线会话。
 
 FROM golang:1.26 AS builder

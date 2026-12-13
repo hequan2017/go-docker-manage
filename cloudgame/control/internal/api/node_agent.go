@@ -1,7 +1,6 @@
 package api
 
 import (
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,20 +18,6 @@ var errTaskClaimRace = errors.New("部署任务已被其他节点代理领取")
 // claimAttempts 领取任务的最大重试次数：并发争抢时重新挑选下一条 pending。
 const claimAttempts = 3
 
-// nodeAgentAuth 校验节点代理共享令牌 X-Node-Token（对比配置 NodeAgent.Token）。
-// 使用常量时间比较，避免按字节提前返回泄露令牌内容。
-func (s *Server) nodeAgentAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		want := s.cfg.NodeAgent.Token
-		got := strings.TrimSpace(r.Header.Get("X-Node-Token"))
-		if want == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-			writeErr(w, CodeUnauthorized, "缺少或错误的 X-Node-Token")
-			return
-		}
-		next(w, r)
-	}
-}
-
 // queryPositiveInt64 读取必填的正整数查询参数，缺失或非法返回 400。
 func queryPositiveInt64(r *http.Request, key string) (int64, error) {
 	raw := strings.TrimSpace(r.URL.Query().Get(key))
@@ -45,20 +30,31 @@ func queryPositiveInt64(r *http.Request, key string) (int64, error) {
 
 // handleNodeAgentFetchTask 节点代理轮询：原子领取该节点最早的一条 pending 任务并置 running。
 // 没有待执行任务时返回 {"task":null}，节点代理据此空闲轮询。
+// 每节点独立令牌命中时忽略 query 的 nodeId，只返回令牌对应节点的任务；
+// 仅全局令牌回退模式才使用 query nodeId，且拒绝已配置独立令牌的节点。
 func (s *Server) handleNodeAgentFetchTask(w http.ResponseWriter, r *http.Request) {
-	nodeID, err := queryPositiveInt64(r, "nodeId")
-	if err != nil {
-		respondError(w, err)
-		return
-	}
-	var node store.Node
-	if err := s.db.First(&node, nodeID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeNotFound, "节点不存在")
+	node := currentNode(r)
+	if node == nil {
+		nodeID, err := queryPositiveInt64(r, "nodeId")
+		if err != nil {
+			respondError(w, err)
 			return
 		}
-		respondError(w, err)
-		return
+		var target store.Node
+		if err := s.db.First(&target, nodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, CodeNotFound, "节点不存在")
+				return
+			}
+			respondError(w, err)
+			return
+		}
+		if strings.TrimSpace(target.AgentTokenHash) != "" {
+			writeErr(w, CodeForbidden, "该节点已配置独立 agentToken，必须使用节点令牌领取任务")
+			return
+		}
+		warnLegacyNodeToken("节点代理领取任务")
+		node = &target
 	}
 	task, err := s.claimPendingTask(node.ID)
 	if err != nil {
@@ -151,6 +147,29 @@ func (s *Server) handleNodeAgentTaskResult(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		respondError(w, err)
 		return
+	}
+	if node := currentNode(r); node != nil {
+		// 每节点独立令牌：只能回报自己节点的任务，跨节点一律 403。
+		if task.NodeID != node.ID {
+			writeErr(w, CodeForbidden, "不能回报其他节点的部署任务")
+			return
+		}
+	} else {
+		// 全局令牌回退模式：目标节点必须尚未配置独立令牌，避免共享令牌越过每节点隔离。
+		var target store.Node
+		if err := s.db.First(&target, task.NodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				writeErr(w, CodeNotFound, "任务所属节点不存在")
+				return
+			}
+			respondError(w, err)
+			return
+		}
+		if strings.TrimSpace(target.AgentTokenHash) != "" {
+			writeErr(w, CodeForbidden, "该节点已配置独立 agentToken，必须使用节点令牌回报任务")
+			return
+		}
+		warnLegacyNodeToken("节点代理回报任务")
 	}
 	if task.Status != store.DeployRunning {
 		writeErr(w, CodeConflict, fmt.Sprintf("任务当前状态为 %s，只有 running 状态可以回报结果", task.Status))

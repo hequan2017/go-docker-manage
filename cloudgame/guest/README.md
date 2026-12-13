@@ -22,7 +22,7 @@ guest/install-agent.ps1 + guest/prepare-golden.ps1   # 制作镜像时执行一�
 |---|---|---|---|---|
 | `reset-session.ps1` | 软重置：停白名单进程、清临时文件、复位分辨率、重启 cg-agent | 是 | 是（杀进程/删临时文件，必须 `-Confirm` 或 `-DryRun`） | 0/1 |
 | `install-agent.ps1` | 复制 agent 到 `C:\cg\agent`、写 `agent.args`、注册登录任务 `CgAgent` | 是 | 是（写文件、建计划任务） | 异常用 `throw`（非 0） |
-| `prepare-golden.ps1` | 黄金镜像准备：电源/更新/GameBar/屏保/分辨率/游戏用户/自动登录/装 agent/清临时文件/可选 sysprep | 是 | 是（注册表、用户、关机） | 0/1（sysprep 会关机） |
+| `prepare-golden.ps1` | 黄金镜像准备：电源/更新/GameBar/屏保/分辨率/游戏用户/自动登录/装 agent/清临时文件/sysprep 前检查清单（`-CheckOnly`）/可选 sysprep | 是 | 是（注册表、用户、关机） | 0/1（sysprep 会关机） |
 
 所有 `.ps1` 均为 **UTF-8 with BOM + CRLF**，中文注释/日志在 Windows PowerShell 5.1 下才能正确显示。
 脚本不安装第三方模块、不访问网络，只用 Windows 自带 cmdlet。
@@ -47,14 +47,40 @@ powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -AutoLogin -AutoLo
 # 4) 重启，用游戏账号登录后再跑一次，让 HKCU 项（屏保/GameBar）落到该用户
 powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -Profile 1080p60 -SkipAgent
 
-# 5) 装游戏、首启更新、关机固化；需要发布模板时再执行
+# 5) 发布前自检（只读，失败项退出码 1），全绿再往下
+powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -CheckOnly
+
+# 6) 装游戏、首启更新、关机固化；需要发布模板时再执行
 powershell -ExecutionPolicy Bypass -File .\prepare-golden.ps1 -Profile 1080p60 -SkipAgent -Sysprep -Confirm
 ```
 
 > `prepare-golden.ps1` 会以子进程调用同目录的 `install-agent.ps1`；两者必须在同一目录。
 > 自动登录在 `sysprep /generalize` 后可能被清理，部署后需要重配或改用无明文方案。
 
-### 2.2 会话回收（每局结束）
+### 2.2 sysprep 前自检清单（-CheckOnly）
+
+`prepare-golden.ps1 -CheckOnly` 只读执行下面这组检查：不写注册表、不建用户、不装 agent、不清理、
+不 sysprep、不写报告；有失败项退出码 1。`-Sysprep` 前也会自动跑同一份清单，**有失败项会拦下**。
+
+| 检查项 | 通过标准 | 典型修复 |
+|---|---|---|
+| 系统版本 / 系统盘空间 | 完整安装的 Windows；系统盘 ≥10GB | 清理或扩容 |
+| GPU 适配器 | `Win32_VideoController` 里有 NVIDIA 卡且状态 OK | 宿主机跑 `New-GameVm.ps1 -DriverCopyOnly` |
+| GPU-P 驱动 DLL | `nvapi64.dll`、`nvcuda.dll`、`nvEncodeAPI64.dll`、`nvml.dll` 齐全 | 重跑驱动复制（关机状态下） |
+| nvidia-smi / 驱动版本 | 能读到 `driver_version`，且与宿主机一致 | 重跑驱动复制；客户机不要装官方驱动包 |
+| cg-agent | `C:\cg\agent\cg-agent.exe` 存在 | `install-agent.ps1 -Source <构建输出>` |
+| 计划任务 | 存在 `CgAgent` 且状态可查 | 重跑 `install-agent.ps1` |
+| guest 重置脚本 | `C:\cg\reset-session.ps1` 存在 | 从仓库 `guest\reset-session.ps1` 复制 |
+| 显示模式 | 当前分辨率 = 档位；刷新率已锁定 | 显示设置 / NVIDIA 控制面板；HDR 无法脚本化 |
+| 挂起的重启 / 更新服务 | 无 RebootRequired / CBS / PendingFileRename 标记 | 先重启完成更新，再 sysprep |
+| 游戏账户 / 自动登录 | 本地账号存在；自动登录未启用或已知会被清掉 | `-CreateUser`；部署后重配自动登录 |
+| sysprep 历史 | `GeneralizationState` 未到 3 次 generalize 上限 | 用干净快照重做，别在同一台机器反复跑 |
+
+- `-SkipChecks` 可以跳过清单强跑 `-Sysprep`，**不推荐**：问题会拖到发布后才暴露。
+- `-DryRun` 下清单照跑（只读）：建议先 `-DryRun` 看要改什么，再 `-CheckOnly` 看环境是否达标。
+- `-CheckOnly` 与 `-Sysprep` / `-AutoLogin` 互斥（自检不写系统、不关机）。
+
+### 2.3 会话回收（每局结束）
 
 由宿主机调用，不需要在客户机里手工执行：
 
@@ -122,6 +148,8 @@ powershell -ExecutionPolicy Bypass -File C:\cg\reset-session.ps1 -SessionId s-00
 | `-AutoLoginPassword` | 空 | 明文密码（写入注册表 `DefaultPassword`） |
 | `-Sysprep` | 关 | 最后执行 `sysprep /generalize /oobe /shutdown /quiet` 并关机；必须 `-Confirm` |
 | `-SkipSysprep` | 关 | 明确不执行 sysprep（与 `-Sysprep` 互斥） |
+| `-CheckOnly` | 关 | 只跑 sysprep 前检查清单（只读，不写报告），有失败项退出 1；与 `-Sysprep`/`-AutoLogin` 互斥 |
+| `-SkipChecks` | 关 | 跳过 sysprep 前检查清单（不推荐；默认失败项会拦住 `-Sysprep`） |
 | `-AgentSource` / `-AgentArgs` | 空 | 透传给 `install-agent.ps1`；不填则跳过 agent 安装 |
 | `-SkipAgent` / `-SkipCleanup` / `-SkipDisplay` / `-SkipUpdatePolicy` | 关 | 跳过对应步骤 |
 | `-LogRoot` | `C:\cg\logs` | 报告目录 `prepare-golden.json` |
@@ -133,7 +161,7 @@ powershell -ExecutionPolicy Bypass -File C:\cg\reset-session.ps1 -SessionId s-00
 | 文件 | 何时写 | 内容 |
 |---|---|---|
 | `C:\cg\logs\reset-<sessionId>.json` | `reset-session.ps1` 非 `-DryRun` | 阶段耗时、结束的进程、清理项、保留/失败项、display 与 agent 状态、失败/警告、总耗时 |
-| `C:\cg\logs\prepare-golden.json` | `prepare-golden.ps1` 非 `-DryRun` | 每一步 已设置/已存在/跳过/警告/失败、清理统计、汇总计数 |
+| `C:\cg\logs\prepare-golden.json` | `prepare-golden.ps1` 非 `-DryRun` | 每一步 已设置/已存在/跳过/警告/失败、清理统计、汇总计数、检查清单（`checks` / `checkCounts` / `sysprepChecksSkipped`） |
 | `C:\cg\agent\agent.args` | `install-agent.ps1` | agent 默认命令行参数（UTF-8 无 BOM，单行） |
 
 `reset-<sessionId>.json` 结构（字段稳定，node-agent 可直接解析）：
@@ -259,6 +287,9 @@ HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon
   `install-agent.ps1`（复制、`agent.args`、计划任务参数）、`prepare-golden.ps1 -DryRun`、`vm-pool/Reset-SessionVm.ps1` 的 Soft/Hard 演练与安全拒绝分支；
 - 已用静态检查确认没有 PS7 专有语法（`??`、`?.`、三元、`-AsHashtable`、`&&`、`||` 等），`.ps1` 为 UTF-8 BOM + CRLF。
 
+- 本次新增的 `-CheckOnly` / sysprep 前检查清单部分：已做括号与引号平衡检查、UTF-8 BOM + CRLF 复核，
+  但**尚未在 Windows PowerShell 5.1 实跑**；上线前按下面第 9 条验证。
+
 **仍需在 Windows PowerShell 5.1 实测**（在 Windows 10/11 或 Server 2022 的客户机里）：
 
 1. `reset-session.ps1 -SessionId test -DryRun` → 计划正确、无报错；
@@ -268,7 +299,9 @@ HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon
 5. 故意改坏 `reset-policy.json` → 确认直接报错而不是继续；
 6. `install-agent.ps1 -Source <目录> -User <账号> -StartNow` → 登录任务生成、进程起来、重启后仍自动启动；
 7. `prepare-golden.ps1` 全流程后重启，确认无屏保/锁屏/GameBar、分辨率正确；
-8. 若启用自动登录，确认 `AutoAdminLogon=1` 且能用该账号进入桌面（仅测试机）。
+8. 若启用自动登录，确认 `AutoAdminLogon=1` 且能用该账号进入桌面（仅测试机）；
+9. `prepare-golden.ps1 -CheckOnly`：未装 agent 时应报「cg-agent 已安装」失败并退出 1；装好后应全绿退出 0，且不写 `C:\cg\logs\prepare-golden.json`；
+10. 清单有失败项时 `-Sysprep -Confirm` 应被拦下（汇总里 sysprep 步骤为失败），`-SkipChecks` 才会强跑。
 
 ## 9. 与 node-agent 的接口
 

@@ -13,7 +13,8 @@ Auth:
 # 允许的浏览器来源；留空表示允许全部（开发默认）。生产填 ["https://console.example.com"]
 AllowedOrigins: []
 
-# 下发给客户端（ready 消息 + /api/ice）的 STUN/TURN 列表；局域网直连可以整段注释掉
+# 下发给客户端（ready 消息 + /api/ice）的 STUN/TURN 列表；局域网直连可以整段注释掉。
+# 非空环境变量 CG_ICE_SERVERS（JSON 数组）会整体覆盖本段，空字符串保留这里的默认值。
 IceServers:
   - urls:
       - "stun:stun.l.google.com:19302"

@@ -21,6 +21,7 @@ import (
 	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/api"
 	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/config"
 	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/control"
+	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/deploy"
 	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/hyperv"
 	"github.com/hequan2017/go-docker-manage/cloudgame/node-agent/internal/pool"
 	"github.com/zeromicro/go-zero/core/conf"
@@ -121,6 +122,27 @@ func main() {
 	})
 	go reporter.Run(ctx)
 
+	// 部署任务轮询：与心跳共用 ControlURL/Token，但独立串行执行，
+	// 同一节点同一时间只处理一个 reset/reinstall/update。
+	var execDone chan struct{}
+	if c.TaskEnabled != nil && *c.TaskEnabled {
+		executor := deploy.New(deploy.Config{
+			BaseURL:  c.ControlURL,
+			NodeID:   c.NodeID,
+			Token:    c.Token,
+			Interval: time.Duration(c.TaskPollSeconds) * time.Second,
+			Pool:     p,
+		})
+		execDone = make(chan struct{})
+		go func() {
+			defer close(execDone)
+			executor.Run(ctx)
+		}()
+		logx.Infof("部署任务轮询配置：enabled=%v interval=%ds（ControlURL/Token 为空时自动关闭）", executor.Enabled(), c.TaskPollSeconds)
+	} else {
+		logx.Infof("TaskEnabled=false，部署任务轮询已关闭")
+	}
+
 	server := &http.Server{
 		Addr:              c.ListenOn,
 		Handler:           api.New(c, p, time.Duration(c.CommandTimeoutSeconds)*time.Second, api.WithAgentLauncher(backend)).Handler(),
@@ -150,6 +172,14 @@ func main() {
 		logx.Errorf("HTTP 服务优雅退出失败：%v", err)
 	}
 	cancel()
+	// 给执行器留出回报终态的时间；超时后继续关闭池，未回报的任务会停留在 running。
+	if execDone != nil {
+		select {
+		case <-execDone:
+		case <-time.After(10 * time.Second):
+			logx.Errorf("部署任务执行器未在 10s 内退出，继续关闭虚拟机池")
+		}
+	}
 	p.Close()
 	logx.Infof("node-agent 已退出")
 }

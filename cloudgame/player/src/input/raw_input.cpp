@@ -164,15 +164,33 @@ void RawInput::HandleMouseMove(int client_x, int client_y) {
   const int height = client.bottom - client.top;
   if (width <= 0 || height <= 0) return;
 
-  const int clamped_x = std::clamp(client_x, 0, width - 1);
-  const int clamped_y = std::clamp(client_y, 0, height - 1);
-  // 客户区只有 1 像素宽/高时 width-1 == 0，直接做除数会除零崩溃（窗口被拖到极小时可复现）。
-  // 分母至少为 1：此时 0..65535 的归一化坐标退化为 0，远端指针固定在该角，不会崩溃。
-  const int span_x = std::max(width - 1, 1);
-  const int span_y = std::max(height - 1, 1);
+  // agent 用 MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK 注入，0..65535 映射的是**整个虚拟桌面**，
+  // 不是窗口客户区。这里先把客户区坐标换算成屏幕坐标，再按虚拟桌面原点/尺寸归一化：
+  // 多显示器（虚拟桌面左上角可能为负）或窗口没有铺满屏幕时，指针才能落到 agent 桌面的对应位置。
+  POINT screen{client_x, client_y};
+  if (!ClientToScreen(hwnd_, &screen)) return;
+
+  const int desktop_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  const int desktop_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int desktop_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  const int desktop_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
   pending_relative_ = false;
-  pending_x_ = static_cast<int32_t>((static_cast<int64_t>(clamped_x) * 65535) / span_x);
-  pending_y_ = static_cast<int32_t>((static_cast<int64_t>(clamped_y) * 65535) / span_y);
+  // 虚拟桌面尺寸异常（远程桌面未就绪/显示器热插拔瞬间）时坐标退化为 (0,0)，而不是除零崩溃。
+  if (desktop_width > 1 && desktop_height > 1) {
+    // 窗口可以有一部分在虚拟桌面外（拖出屏幕边缘）：先钳位到桌面范围，越界部分贴边。
+    const int clamped_x =
+        std::clamp(static_cast<int>(screen.x) - desktop_left, 0, desktop_width - 1);
+    const int clamped_y =
+        std::clamp(static_cast<int>(screen.y) - desktop_top, 0, desktop_height - 1);
+    const int span_x = std::max(desktop_width - 1, 1);
+    const int span_y = std::max(desktop_height - 1, 1);
+    pending_x_ = static_cast<int32_t>((static_cast<int64_t>(clamped_x) * 65535) / span_x);
+    pending_y_ = static_cast<int32_t>((static_cast<int64_t>(clamped_y) * 65535) / span_y);
+  } else {
+    pending_x_ = 0;
+    pending_y_ = 0;
+  }
   has_pending_move_ = true;
 }
 

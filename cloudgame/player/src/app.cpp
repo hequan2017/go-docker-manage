@@ -29,7 +29,11 @@ constexpr int64_t kClientReadyTimeoutUs = 10 * 1000 * 1000;
 #if CG_ENABLE_WEBRTC
 // WebRTC 重建预算：每次 ready 入房算一代，最多重建 3 次 PeerConnection，ICE 连通后恢复。
 constexpr int kWebRtcRebuildBudget = 3;
+// ICE failed / peer-left 清理后等待新 offer/stream-info 的超时：超过则主动断开 WS 触发信令重连。
+constexpr int64_t kOfferWaitTimeoutUs = 10 * 1000 * 1000;
 #endif
+// D3D11 设备丢失后最多重建 3 次（每次内部还有 2 次连续失败上限），仍失败则退出。
+constexpr int kMaxDeviceRecoveries = 3;
 
 }  // namespace
 
@@ -202,8 +206,20 @@ void App::OnWsDisconnected(int code, const std::string& reason) {
     media_reset_pending_ = true;
   }
   webrtc_connected_.store(false);
+#if CG_ENABLE_WEBRTC
+  // WS 已断开：重连本身由 WsClient 负责，作废“等待新 offer”的计时器，
+  // 否则会在重连退避期间再次请求强制重连，形成无意义的反复断开。
+  webrtc_offer_wait_deadline_us_.store(0);
+#endif
   char buffer[320] = {};
   switch (code) {
+    case 1000:  // 本地主动请求重连（ICE 失败/peer-left 后长时间没有新 offer）
+      if (reason == "本地请求重连") {
+        snprintf(buffer, sizeof(buffer), "与云端实例断开，正在重连信令");
+      } else {
+        snprintf(buffer, sizeof(buffer), "信令断开（1000）：%s", reason.c_str());
+      }
+      break;
     case 4001:  // 同一会话在别处登录：继续重连会互踢，停止自动重连
       ws_.StopReconnecting();
       snprintf(buffer, sizeof(buffer), "会话已在其他播放端登录（4001），已停止重连");
@@ -392,6 +408,10 @@ void App::HandleSignalMessage(const json::Value& message) {
 }
 
 void App::HandleStreamInfo(const json::Value& message) {
+#if CG_ENABLE_WEBRTC
+  // 收到 stream-info 说明 agent 仍然存活：取消“等待新 offer/stream-info”的超时兜底。
+  webrtc_offer_wait_deadline_us_.store(0);
+#endif
   StreamInfo info;
   info.codec = message.GetString("codec", "h264");
   info.transport = message.GetString("transport", "");
@@ -447,6 +467,10 @@ void App::HandleOfferMessage(const json::Value& message) {
     CG_LOG_WARN("收到 offer 但缺少 sdp 字段");
     return;
   }
+#if CG_ENABLE_WEBRTC
+  // 新 offer 到达：取消 peer-left / ICE failed 后启动的“等待新 offer”超时兜底。
+  webrtc_offer_wait_deadline_us_.store(0);
+#endif
   CG_LOG_INFO("收到 offer（%zu 字节）", sdp.size());
 #if CG_ENABLE_WEBRTC
   std::lock_guard<std::mutex> lock(webrtc_mutex_);
@@ -674,6 +698,9 @@ void App::Tick() {
     CG_LOG_WARN(
         "WebRTC 连接失效（peer-left / ICE 失败）：已清理 PeerConnection，等待新 offer（剩余重建预算 %d）",
         webrtc_rebuild_budget_.load());
+    // 兜底：清理后 10 秒内仍没有新 offer/stream-info，说明 agent 没有重建（或 offer 丢失）。
+    // 只清理不重连会让播放端永久停在“等待新的 offer”，所以超时后主动断开信令触发重连。
+    webrtc_offer_wait_deadline_us_.store(NowUs() + kOfferWaitTimeoutUs);
   }
 #endif
 
@@ -689,6 +716,18 @@ void App::Tick() {
     StopMedia();
 #endif
   }
+
+#if CG_ENABLE_WEBRTC
+  const int64_t offer_wait_deadline = webrtc_offer_wait_deadline_us_.load();
+  if (offer_wait_deadline != 0 && NowUs() >= offer_wait_deadline) {
+    webrtc_offer_wait_deadline_us_.store(0);
+    SetStatus("与云端实例断开，正在重连信令");
+    CG_LOG_WARN(
+        "ICE 失败/peer-left 后 %d 秒内未收到新的 offer 或 stream-info：主动断开信令触发重连",
+        static_cast<int>(kOfferWaitTimeoutUs / 1000000));
+    ws_.ForceReconnect();
+  }
+#endif
 
 #if CG_ENABLE_WEBRTC
   // UDP 回退与 WebRTC 互斥：接收端已建立时，停掉此前因 stream-info（未声明 transport）提前启动的
@@ -1440,6 +1479,34 @@ void App::ApplyPendingResize() {
   force_redraw_.store(true);
 }
 
+bool App::RecoverRenderer(const char* reason) {
+  const char* text = reason != nullptr ? reason : "未说明";
+  if (device_recover_count_ >= kMaxDeviceRecoveries) {
+    SetStatus("D3D11 设备丢失，重建次数用尽，播放器退出");
+    CG_LOG_ERROR("D3D11 设备丢失（%s）：已重建 %d 次仍未恢复，播放器退出", text,
+                 device_recover_count_);
+    return false;
+  }
+  ++device_recover_count_;
+
+  // 叠层的 D2D render target AddRef 了旧交换链的后备缓冲：重建前必须先释放，
+  // 否则旧缓冲释放不掉，新交换链 GetBuffer 会一直失败（表现为黑屏）。
+  overlay_.ResetTarget();
+  SetStatus("D3D11 设备丢失，正在重建…");
+  CG_LOG_WARN("D3D11 设备丢失（%s）：尝试重建（第 %d 次）", text, device_recover_count_);
+
+  std::string error;
+  if (!renderer_.RecoverFromDeviceLost(&error)) {
+    SetStatus("D3D11 设备丢失，渲染无法恢复，播放器退出");
+    CG_LOG_ERROR("D3D11 设备丢失（%s）且重建失败：%s，播放器退出", text, error.c_str());
+    return false;
+  }
+  SetStatus("D3D11 设备已重建，恢复渲染");
+  CG_LOG_INFO("D3D11 设备/交换链已重建（%s），恢复渲染", text);
+  force_redraw_.store(true);
+  return true;
+}
+
 void App::ToggleFullscreen() {
   if (hwnd_ == nullptr) return;
   if (!fullscreen_) {
@@ -1665,8 +1732,15 @@ int App::Run() {
     render_us_.store(NowUs() - render_start_us);
     if (has_frame) frames_rendered_.fetch_add(1);
     if (!presented && renderer_.device_lost()) {
-      CG_LOG_ERROR("D3D11 设备丢失，播放器退出");
-      quit_ = true;
+      // Present 只标记不重试：这里统一重建设备/交换链；失败或次数用尽才退出（不再死循环）。
+      if (now_ms - last_device_recover_ms_ < 1000) continue;  // 每秒最多重建一次，避免每帧重建
+      last_device_recover_ms_ = now_ms;
+      if (RecoverRenderer("Present 失败")) {
+        // 重建用的是旧窗口尺寸：把最近一次 WM_SIZE 记下的客户区尺寸重新应用一遍。
+        pending_resize_ = pending_width_ > 0 && pending_height_ > 0;
+      } else {
+        quit_ = true;
+      }
     }
   }
 

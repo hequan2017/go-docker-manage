@@ -1,0 +1,46 @@
+# TURN/STUN 下发片段：**control 与 signaling 必须配同一份**。
+#
+# 用法：把下面 IceServers: 整段（含缩进）分别替换
+#   cloudgame/deploy/control.container.yaml  顶层 IceServers:
+#   cloudgame/deploy/signaling.container.yaml 顶层 IceServers:
+# 两处指向同一台 TURN、同一组凭证；不一致的典型症状是"画面只有单向"或 ICE 直接失败。
+#
+# 为什么必须两个都配：
+#   - signaling 通过 /ws 的 ready 消息把 ICE 下发给 player；
+#   - control 在创建会话时把 ICE 下发给 agent。
+#   player 拿到的是 signaling 的列表、agent 拿到的是 control 的列表，缺一边就没有中继。
+#
+# 推荐把同一份列表压成一行 JSON，用 CG_ICE_SERVERS 同时注入 control 与 signaling
+# （空字符串不覆盖；非法 JSON/scheme 启动即退出），无需重建镜像：
+#   export CG_ICE_SERVERS='[{"urls":["stun:turn.example.com:3478"]},{"urls":["turn:turn.example.com:3478?transport=udp"],"username":"cloudgame","credential":"<TURN_PASSWORD>"}]'
+# 不使用环境变量时，才需要把下面 IceServers: 段贴进两个 container.yaml 并重建镜像
+# （配置是 COPY 进镜像的）：
+#   docker compose -f cloudgame/deploy/docker-compose.yml build control signaling
+# 或者用 bind mount 覆盖 /app/etc/control.yaml（见 docs/production.md 第 6 节）。
+#
+# 凭证来源：coturn 的 TURN_USER / TURN_PASSWORD（长期凭证 / 静态用户名密码，默认），
+# 即 IceServers 里的 username / credential 与这两个值一致。
+# 如果开了 TURN_SECRET（static-auth-secret），凭证必须由服务端按 HMAC 现算，
+# 写死在这里会被拒绝——当前控制面还没有签发逻辑，别开。
+
+IceServers:
+  # 1) STUN：自建 coturn 同时提供 STUN，用来发现客户端公网地址。
+  #    只有完全没有 TURN 时才用公共 STUN（stun.l.google.com），生产自建。
+  - urls:
+      - "stun:turn.example.com:3478"
+  # 2) 主用中继：UDP 传输，延迟最低，走 3478/udp
+  - urls:
+      - "turn:turn.example.com:3478?transport=udp"
+    username: "cloudgame"
+    credential: "替换成 TURN_PASSWORD"
+  # 3) 兜底中继：封 UDP 的企业网/校园网走 3478/tcp
+  - urls:
+      - "turn:turn.example.com:3478?transport=tcp"
+    username: "cloudgame"
+    credential: "替换成 TURN_PASSWORD"
+  # 4) 可选：TURN over TLS。只有 coturn 挂了证书（5349 起来）才能用；
+  #    没开就删掉这条，否则客户端会先尝试失败再回落，握手慢一拍。
+  # - urls:
+  #     - "turns:turn.example.com:5349?transport=tcp"
+  #   username: "cloudgame"
+  #   credential: "替换成 TURN_PASSWORD"

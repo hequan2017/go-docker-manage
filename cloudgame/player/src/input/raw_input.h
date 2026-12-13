@@ -2,7 +2,10 @@
 // 统一下发为 22 字节的 InputEvent（wire.h），由 App 通过 WebRTC DataChannel 或 WS 发出。
 //
 // 约定：
-//   - 非捕获模式：鼠标移动上报窗口客户区绝对坐标（归一化到 0..65535）；
+//   - 非捕获模式：鼠标移动上报**虚拟桌面**绝对坐标（0..65535）。agent 侧用
+//     MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK 注入，0..65535 映射的是整个虚拟桌面
+//     （多显示器时左上角可能为负），所以这里必须先 ClientToScreen 再按虚拟桌面原点/尺寸
+//     归一化，不能按窗口客户区归一化，否则多屏/窗口非全屏时远端指针与画面错位；
 //   - 捕获模式（F9）：ClipCursor 限制在窗口内，鼠标移动上报像素位移（kInputRelative）；
 //   - 本地热键 F1/F9/F11 不上报远端；
 //   - 失焦时释放所有按下的键/鼠标键，并发送一次 kFocus（flags=kInputUp）。
@@ -29,7 +32,7 @@ class RawInput {
 
   // 处理 WM_INPUT。
   void HandleRawInput(LPARAM lparam);
-  // 处理 WM_MOUSEMOVE（非捕获模式下的绝对坐标来源）。
+  // 处理 WM_MOUSEMOVE（非捕获模式下的绝对坐标来源，内部换算到虚拟桌面 0..65535）。
   void HandleMouseMove(int client_x, int client_y);
 
   void OnFocusLost();

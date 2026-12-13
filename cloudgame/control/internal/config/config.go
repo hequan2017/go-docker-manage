@@ -47,7 +47,7 @@ type Config struct {
 	Wallet WalletConfig `json:",optional"`
 	// MaxSessionsPerUser 单个用户同时可存在的未结算会话上限（creating/running/arrears），默认 2。
 	MaxSessionsPerUser int `json:",optional"`
-	// NodeAgent 节点代理（Windows 服务）共享令牌配置。
+	// NodeAgent 节点代理配置（全局兜底令牌 + 虚拟机池调用参数）。
 	NodeAgent NodeAgentConfig `json:",optional"`
 	// WebPlayer 静态播放页目录。
 	WebPlayer WebPlayerConfig `json:",optional"`
@@ -102,8 +102,9 @@ type WalletConfig struct {
 
 // NodeAgentConfig 节点代理配置。
 type NodeAgentConfig struct {
-	// Token 节点代理轮询任务/回报结果时携带的共享令牌（请求头 X-Node-Token），
-	// 默认 dev-node-token，生产环境必须替换。
+	// Token 控制面调用 node-agent 管理接口时携带的共享令牌（请求头 X-Node-Token），
+	// 同时是节点未配置独立 agentToken 时的开发兜底。默认 dev-node-token，生产必须替换。
+	// 每节点独立令牌存 Node.AgentTokenHash，不保存在配置里。
 	Token string `json:",optional"`
 	// Enabled 是否在创建会话时向节点 node-agent 申请预热虚拟机。
 	// 默认 false，保持“创建即 running”的旧行为（便于本地 e2e 与无节点环境）。
@@ -306,9 +307,11 @@ func (c *Config) Normalize() error {
 	return nil
 }
 
-// ApplyEnvOverrides 用环境变量覆盖三处共享密钥（配置结构不变，只做注入与校验）：
+// ApplyEnvOverrides 用环境变量覆盖共享密钥与 ICE 列表（配置结构不变，只做注入与校验）：
 //
 //   - CG_JWT_SECRET / CG_STREAM_SECRET / CG_NODE_TOKEN 非空时覆盖配置文件里的同名密钥；
+//   - CG_ICE_SERVERS 非空时按 JSON 数组解析并覆盖 IceServers（urls 非空，scheme 只允许
+//     stun/turn/turns），空字符串保留 YAML 默认值；非法值返回错误，调用方应直接退出；
 //   - CG_ENV=production 时，任意一处仍是仓库默认值即返回错误，调用方应直接退出；
 //   - 非生产环境仍在使用默认值时返回告警文案，由 main 打成 WARN。
 //
@@ -322,6 +325,14 @@ func (c *Config) ApplyEnvOverrides() ([]string, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv(EnvNodeToken)); v != "" {
 		c.NodeAgent.Token = v
+	}
+	// ICE 列表用 JSON 数组注入，覆盖后创建会话、ticket 与 stream 响应都读取 cfg.IceServers。
+	if raw := strings.TrimSpace(os.Getenv(EnvIceServers)); raw != "" {
+		servers, err := ParseIceServersEnv(raw)
+		if err != nil {
+			return nil, err
+		}
+		c.IceServers = servers
 	}
 
 	defaulted := make([]string, 0, 3)

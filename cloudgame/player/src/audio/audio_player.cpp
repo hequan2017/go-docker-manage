@@ -54,7 +54,7 @@ bool AudioPlayer::Start(std::string* error) {
   ring_.assign(kRingSamples, 0);
   ring_read_ = 0;
   ring_write_ = 0;
-  ring_size_ = 0;
+  ring_size_.store(0);
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     opus_queue_.clear();
@@ -97,7 +97,7 @@ void AudioPlayer::Stop() {
     decoder_ = nullptr;
   }
   ring_.clear();
-  ring_size_ = 0;
+  ring_size_.store(0);
   ring_read_ = 0;
   ring_write_ = 0;
   {
@@ -121,10 +121,11 @@ void AudioPlayer::PushOpus(const uint8_t* data, size_t length) {
 AudioPlayer::Stats AudioPlayer::Snapshot() const {
   std::lock_guard<std::mutex> lock(stats_mutex_);
   Stats result = stats_;
-  if (!ring_.empty()) {
-    result.buffer_ms =
-        static_cast<double>(ring_size_) / static_cast<double>(kChannels) / kSampleRate * 1000.0;
-  }
+  // ring_size_ 是 atomic：音频线程更新缓冲深度的同时主线程可能在做叠层刷新，
+  // 这里读到的都是完整值（ring_ 本身不在这里触碰，避免与 Stop() 的 clear() 竞争）。
+  const size_t buffered_samples = ring_size_.load();
+  result.buffer_ms = static_cast<double>(buffered_samples) /
+                     static_cast<double>(kChannels) / kSampleRate * 1000.0;
   return result;
 }
 
@@ -335,18 +336,18 @@ size_t AudioPlayer::RingWrite(const int16_t* data, size_t samples) {
     ring_[ring_write_] = data[index];
     ring_write_ = (ring_write_ + 1) % ring_.size();
   }
-  ring_size_ += writable;
+  ring_size_.fetch_add(writable);
   return writable;
 }
 
 size_t AudioPlayer::RingRead(int16_t* data, size_t samples) {
   if (ring_.empty() || samples == 0) return 0;
-  const size_t readable = std::min(samples, ring_size_);
+  const size_t readable = std::min(samples, ring_size_.load());
   for (size_t index = 0; index < readable; ++index) {
     data[index] = ring_[ring_read_];
     ring_read_ = (ring_read_ + 1) % ring_.size();
   }
-  ring_size_ -= readable;
+  ring_size_.fetch_sub(readable);
   return readable;
 }
 

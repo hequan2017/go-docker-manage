@@ -5,3 +5,9 @@ out/
 *.user
 *.suo
 *.log
+
+# TLS 证书与私钥（见 docs/production.md 第 3 节）：私钥绝不能进仓库
+deploy/certs/
+deploy/coturn/certs/
+# compose 的密钥文件（CG_* / TURN_*）
+deploy/.env

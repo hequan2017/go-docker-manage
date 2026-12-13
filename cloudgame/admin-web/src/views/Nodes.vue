@@ -3,10 +3,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList } from '../utils/data'
+import { asPage } from '../utils/data'
 import { formatDateTime, usagePercent } from '../utils/format'
 
 // 心跳超过 30 秒视为过期：node-agent 默认 10 秒一次心跳，连续丢 3 次即视为掉线。
@@ -18,11 +19,16 @@ const checkingId = ref(null)
 const nodes = ref([])
 const loadError = ref('')
 const nowTs = ref(Date.now())
+// 服务端分页：page 从 1 开始，默认 20/页；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let loadSeq = 0
 let clockTimer = null
 
 const dialogVisible = ref(false)
 const dialogMode = ref('create')
 const editingId = ref(null)
+// 编辑时展示节点是否已有独立令牌；令牌明文只在新建/重置时提交，编辑不回显。
+const editingHasAgentToken = ref(false)
 const formRef = ref(null)
 
 function defaultForm() {
@@ -34,6 +40,8 @@ function defaultForm() {
     agentPort: 8091,
     agentUrl: '',
     agentKey: '',
+    agentToken: '',
+    clearAgentToken: false,
     status: 'online',
     capacity: 8,
     gpuModel: '',
@@ -155,22 +163,42 @@ function reportedHint(row) {
 }
 
 async function load() {
-  if (loading.value) return
+  const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
   try {
-    nodes.value = asList(await adminApi.nodes())
+    const data = await adminApi.nodes({ page: paging.page, pageSize: paging.pageSize })
+    if (seq !== loadSeq) return
+    const page = asPage(data, paging.pageSize)
+    nodes.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
   } catch (error) {
     // 提示由 axios 拦截器统一处理
-    loadError.value = '节点列表加载失败：' + (error.bizMessage || '未知错误')
+    if (seq === loadSeq) loadError.value = '节点列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  load()
 }
 
 function openCreate() {
   dialogMode.value = 'create'
   editingId.value = null
+  editingHasAgentToken.value = false
   Object.assign(form, defaultForm())
   dialogVisible.value = true
   nextTick(() => formRef.value?.clearValidate())
@@ -179,6 +207,7 @@ function openCreate() {
 function openEdit(row) {
   dialogMode.value = 'edit'
   editingId.value = row.id
+  editingHasAgentToken.value = Boolean(row.hasAgentToken)
   Object.assign(form, {
     name: row.name || '',
     region: row.region || '',
@@ -186,6 +215,8 @@ function openEdit(row) {
     agentPort: Number(row.agentPort) || 8091,
     agentUrl: row.agentUrl || '',
     agentKey: row.agentKey || '',
+    agentToken: '',
+    clearAgentToken: false,
     status: row.status || 'offline',
     capacity: Number(row.capacity) || 0,
     gpuModel: row.gpuModel || '',
@@ -196,7 +227,7 @@ function openEdit(row) {
 }
 
 function buildPayload() {
-  return {
+  const payload = {
     name: form.name.trim(),
     region: form.region.trim(),
     host: form.host.trim(),
@@ -208,6 +239,13 @@ function buildPayload() {
     gpuModel: form.gpuModel.trim(),
     gpuCount: Number(form.gpuCount) || 0,
   }
+  // agentToken 只写不读：留空不提交（表示不修改）；clearAgentToken 仅在编辑时显式发送。
+  const agentToken = form.agentToken.trim()
+  if (agentToken) payload.agentToken = agentToken
+  if (dialogMode.value === 'edit' && form.clearAgentToken && !agentToken) {
+    payload.clearAgentToken = true
+  }
+  return payload
 }
 
 async function submit() {
@@ -492,6 +530,14 @@ onBeforeUnmount(() => {
             <span v-else class="muted small">未绑定</span>
           </template>
         </el-table-column>
+        <el-table-column label="节点令牌" width="96">
+          <template #default="{ row }">
+            <el-tag v-if="row.hasAgentToken" size="small" type="success" effect="plain">
+              已配置
+            </el-tag>
+            <el-tag v-else size="small" type="info" effect="plain">未配置</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="状态" width="78">
           <template #default="{ row }">
             <StatusTag kind="node" :value="row.status" />
@@ -560,6 +606,16 @@ onBeforeUnmount(() => {
           <el-empty description="暂无节点，点击右上角新建" :image-size="80" />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog
@@ -602,6 +658,35 @@ onBeforeUnmount(() => {
           <el-form-item label="Agent Key" prop="agentKey">
             <el-input v-model="form.agentKey" placeholder="node-1（node-agent 的 NodeID）" clearable />
             <div class="form-tip">用于 node-agent 心跳定位节点，留空表示未绑定。</div>
+          </el-form-item>
+          <el-form-item label="节点令牌（agentToken）" prop="agentToken" class="span-2">
+            <el-input
+              v-model="form.agentToken"
+              type="password"
+              show-password
+              clearable
+              maxlength="512"
+              :placeholder="
+                dialogMode === 'edit' && editingHasAgentToken
+                  ? '留空表示不修改；填写即重置为新的节点令牌'
+                  : '为该节点生成并填写独立令牌（例如 openssl rand -hex 32）'
+              "
+              @input="form.clearAgentToken = false"
+            />
+            <div class="form-tip">
+              {{
+                dialogMode === 'edit' && editingHasAgentToken
+                  ? '已配置独立令牌；留空不修改。令牌只保存 SHA-256，页面不会回显明文。'
+                  : '令牌只写不读，保存后仅显示“已配置”；node-agent 的 Token 必须与之一致。'
+              }}
+            </div>
+            <el-checkbox
+              v-if="dialogMode === 'edit' && editingHasAgentToken"
+              v-model="form.clearAgentToken"
+              :disabled="!!form.agentToken.trim()"
+            >
+              清除节点令牌（该节点将回退全局令牌，仅限开发环境）
+            </el-checkbox>
           </el-form-item>
           <el-form-item label="状态">
             <el-select v-model="form.status">

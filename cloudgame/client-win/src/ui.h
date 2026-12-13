@@ -37,7 +37,7 @@ struct EditState {
 
 enum class Page { Login, Lobby };
 enum class LobbyTab { Games, Sessions };
-enum class ModalKind { None, Quality, ConfirmStop };
+enum class ModalKind { None, Quality, ConfirmStop, Wallet, Recharge };
 
 struct GameCard {
   long long id = 0;
@@ -60,6 +60,16 @@ struct SessionRow {
   long long pricePerMinuteCents = 0;
   long long liveExtraSeconds = 0;  // 心跳之后又过去的秒数，仅 running 时非 0
   long long lastHeartbeatEpoch = 0;  // UTC 秒，用于估算实时时长
+};
+
+// 钱包流水行（/api/wallet 的 transactions）。金额单位一律为分。
+struct WalletTx {
+  long long id = 0;
+  std::wstring type;              // 服务端原始类型：recharge/consume/bonus/adjust
+  long long amountCents = 0;      // 正数入账、负数扣费
+  long long balanceAfterCents = 0;
+  std::wstring remark;
+  std::wstring time;              // 已格式化的展示时间（服务端时区）
 };
 
 struct Toast {
@@ -97,6 +107,21 @@ struct UiModel {
   std::wstring activeCategory;
   std::vector<SessionRow> sessions;
   std::wstring sessionsError;
+  // 正在申请重连票据的会话 id（0 = 无请求），用于禁用“继续”按钮、避免重复点击。
+  long long resumeSessionId = 0;
+
+  // 钱包
+  std::vector<WalletTx> walletTx;
+  bool walletLoaded = false;
+  bool walletDemoRechargeOff = false;  // 控制面关闭演示充值：隐藏充值按钮
+  long long walletFrozenCents = 0;
+  long long walletTotalRechargeCents = 0;
+  long long walletTotalConsumeCents = 0;
+  std::wstring walletError;
+  bool walletBusy = false;
+  EditState* rechargeEdit = nullptr;
+  std::wstring rechargeError;
+  bool rechargeBusy = false;
 
   // 弹窗
   long long modalGameId = 0;
@@ -136,7 +161,10 @@ class Ui {
 
   // 鼠标滚轮：返回是否发生滚动。
   bool Wheel(float xDip, float yDip, float delta);
+  // 钱包流水列表滚轮（wallet 弹窗打开时由 App 单独调用，避免滚动背后的列表）。
+  bool WheelWallet(float xDip, float yDip, float delta);
   void ResetScroll();
+  void ResetWalletScroll();
 
   static bool IsEditId(const std::string& id);
   bool InputRect(const std::string& id, D2D1_RECT_F& out) const;
@@ -186,6 +214,8 @@ class Ui {
   void LayoutSessions(const UiModel& model);
   void LayoutQualityModal(const UiModel& model);
   void LayoutStopModal(const UiModel& model);
+  void LayoutWalletModal(const UiModel& model);
+  void LayoutRechargeModal(const UiModel& model);
 
   // 绘制
   void PaintBackground();
@@ -196,6 +226,8 @@ class Ui {
   void PaintSessions(const UiModel& model);
   void PaintQualityModal(const UiModel& model);
   void PaintStopModal(const UiModel& model);
+  void PaintWalletModal(const UiModel& model);
+  void PaintRechargeModal(const UiModel& model);
   void PaintToasts(const UiModel& model);
   void PaintInput(const EditState* edit, const D2D1_RECT_F& rect, bool focused,
                   bool caretVisible);
@@ -234,11 +266,14 @@ class Ui {
   // 滚动
   float scrollGames_ = 0.0f;
   float scrollSessions_ = 0.0f;
+  float scrollWallet_ = 0.0f;
   float gamesContent_ = 0.0f;
   float sessionsContent_ = 0.0f;
+  float walletContent_ = 0.0f;
   D2D1_RECT_F gamesView_{};
   D2D1_RECT_F sessionsView_{};
   D2D1_RECT_F sessionList_{};
+  D2D1_RECT_F walletList_{};
 
   // 登录页几何
   D2D1_RECT_F loginCard_{};
@@ -266,6 +301,7 @@ class Ui {
 
   // 会话表
   std::vector<D2D1_RECT_F> sessionRows_;
+  std::vector<D2D1_RECT_F> sessionResumeRects_;
   std::vector<D2D1_RECT_F> sessionStopRects_;
 
   // 弹窗几何
@@ -275,6 +311,20 @@ class Ui {
   D2D1_RECT_F modalConfirm_{};
   D2D1_RECT_F modalStopCancel_{};
   D2D1_RECT_F modalStopConfirm_{};
+
+  // 钱包弹窗几何
+  D2D1_RECT_F walletPanel_{};
+  std::vector<D2D1_RECT_F> walletRows_;
+  D2D1_RECT_F walletRefresh_{};
+  D2D1_RECT_F walletRecharge_{};
+  D2D1_RECT_F walletClose_{};
+
+  // 充值对话框几何
+  D2D1_RECT_F rechargePanel_{};
+  D2D1_RECT_F rechargeField_{};
+  D2D1_RECT_F rechargeErrorRect_{};
+  D2D1_RECT_F rechargeCancel_{};
+  D2D1_RECT_F rechargeConfirm_{};
 };
 
 }  // namespace cg

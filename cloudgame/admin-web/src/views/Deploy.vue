@@ -3,10 +3,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList } from '../utils/data'
+import { asList, asPage } from '../utils/data'
 import {
   DEPLOY_ACTION_OPTIONS,
   DEPLOY_STATUS_OPTIONS,
@@ -16,8 +17,7 @@ import {
   statusMeta,
 } from '../utils/format'
 
-// 与文档一致：列表最多取 100 条，自动刷新间隔 5 秒。
-const TASK_LIMIT = 100
+// 与文档一致：自动刷新间隔 5 秒；列表走服务端分页，默认 20 条/页。
 const REFRESH_INTERVAL = 5000
 
 const tasks = ref([])
@@ -33,6 +33,8 @@ const nodeFilter = ref('')
 const autoRefresh = ref(true)
 const lastRefreshedAt = ref(null)
 const retryingId = ref(null)
+// 服务端分页：page 从 1 开始；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
 
 let timer = null
 // 标记组件是否已卸载：避免首屏加载较慢时，卸载后仍启动自动刷新定时器。
@@ -55,7 +57,7 @@ const lastRefreshedText = computed(() => {
 })
 
 function taskParams() {
-  const params = { limit: TASK_LIMIT }
+  const params = { page: paging.page, pageSize: paging.pageSize }
   if (statusFilter.value) params.status = statusFilter.value
   if (nodeFilter.value) params.nodeId = nodeFilter.value
   return params
@@ -71,7 +73,11 @@ async function fetchTasks({ silent = false } = {}) {
       taskParams(),
       silent ? { silent: true } : {},
     )
-    tasks.value = asList(data)
+    const page = asPage(data, paging.pageSize)
+    tasks.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
     lastRefreshedAt.value = new Date()
     refreshFailed.value = false
     loadError.value = ''
@@ -129,9 +135,26 @@ watch(autoRefresh, (value) => {
 })
 
 watch([statusFilter, nodeFilter], () => {
+  // 筛选变化回到第 1 页，total 也按新条件重新统计。
+  paging.page = 1
   if (loading.value || refreshing.value) pendingReload = true
   else fetchTasks()
 })
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  if (loading.value || refreshing.value) pendingReload = true
+  else fetchTasks()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  if (loading.value || refreshing.value) pendingReload = true
+  else fetchTasks()
+}
 
 onMounted(async () => {
   await refreshAll()
@@ -351,7 +374,7 @@ async function retry(row) {
           <el-option v-for="node in nodes" :key="node.id" :label="node.name" :value="node.id" />
         </el-select>
         <span class="summary muted small">
-          共 {{ tasks.length }} 条 · 执行中 {{ statusCounts.running || 0 }} · 失败
+          共 {{ paging.total }} 条 · 本页执行中 {{ statusCounts.running || 0 }} · 失败
           {{ statusCounts.failed || 0 }}
         </span>
         <div class="spacer" />
@@ -447,6 +470,16 @@ async function retry(row) {
           />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading || refreshing"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog

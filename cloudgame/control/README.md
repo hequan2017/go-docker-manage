@@ -68,7 +68,7 @@ open http://127.0.0.1:8090/player/
 | `Stream.Secret` | `dev-stream-secret` | **必须与 signaling 的 `Auth.Secret` 一致**；`CG_STREAM_SECRET` 可覆盖 |
 | `Stream.PreAuthorizeMinutes` | 30 | 预授权窗口（分钟），最小值 5 |
 | `Stream.TokenTTLSeconds` | 7200 | agent/player 令牌有效期，最小值 600 |
-| `NodeAgent.Token` | `dev-node-token` | 调用节点 node-agent 时携带的共享令牌（`X-Node-Token`）；同时用于校验 node-agent 心跳的 `Authorization: Bearer`；`CG_NODE_TOKEN` 可覆盖 |
+| `NodeAgent.Token` | `dev-node-token` | 调用节点 node-agent 管理接口时携带的共享令牌（`X-Node-Token`，对应 node-agent 的 `APIToken`）；也是节点未配置独立令牌时的开发兜底；`CG_NODE_TOKEN` 可覆盖 |
 | `Wallet.DemoRecharge` | `false` | 演示充值接口开关；`etc/control.yaml` 显式置 true 便于开发，关闭时接口返回 403「演示充值已关闭」 |
 | `MaxSessionsPerUser` | `2` | 单用户同时存在的未结算会话上限（creating/running/arrears），超限返回 409 |
 | `NodeAgent.Enabled` | `false` | 开启后创建会话自动申请预热 VM；关闭时保持“创建即 running”的旧行为 |
@@ -79,13 +79,25 @@ open http://127.0.0.1:8090/player/
 | `NodeAgent.ReadyTimeoutSeconds` | `90` | 排队等待就绪的最长时间，超时置 failed 并释放节点 |
 | `WebPlayer.Dir` | `cloudgame/web-player` | 静态播放页目录，缺失时 `/player/` 返回 404 并打印提示 |
 | `CORS.AllowedOrigins` | `localhost:5173`、`127.0.0.1:5173` | 管理后台开发服务器来源 |
-| `IceServers` | Google STUN | 随 `stream` 下发给播放端 |
+| `IceServers` | Google STUN | 随 `stream` 与 `ticket` 下发给播放端；可用 `CG_ICE_SERVERS`（JSON 数组）覆盖 |
 | `BootstrapAdmin` | `admin/admin123` | 启动时确保存在且为可用管理员 |
 | `Seed.EnableDemo` / `DemoBalanceCents` | `true` / `20000` | 演示账号与初始余额 |
 
-密钥注入：`CG_JWT_SECRET` / `CG_STREAM_SECRET` / `CG_NODE_TOKEN` 非空时覆盖配置文件同名项；
-`CG_ENV=production`（兼容 `prod`）时只要还有一项是仓库默认值就拒绝启动并退出，
+密钥与 ICE 注入：`CG_JWT_SECRET` / `CG_STREAM_SECRET` / `CG_NODE_TOKEN` 非空时覆盖配置文件同名项；
+`CG_ICE_SERVERS` 非空时按 JSON 数组覆盖 `IceServers`（空字符串保留 YAML 默认值，`[]` 表示显式清空）；
+`CG_ENV=production`（兼容 `prod`）时只要还有一项密钥是仓库默认值就拒绝启动并退出，
 非生产环境仍在使用默认值时启动打 `[安全警告]` 日志。配置结构不因注入而改变。
+
+TURN 注入示例（control 与 signaling 必须配同一份）：
+
+```bash
+export CG_ICE_SERVERS='[{"urls":["turn:turn.example.com:3478?transport=udp"],"username":"cloudgame","credential":"<TURN_PASSWORD>"}]'
+```
+
+值必须是 JSON 数组；每项 `urls` 不能为空，scheme 只允许 `stun` / `turn` / `turns`，
+非法值启动时直接退出并打印中文原因。TURN 凭据用 coturn 的长期凭证（静态用户名密码，
+`username` / `credential` 对应 `TURN_USER` / `TURN_PASSWORD`）；
+`TURN_SECRET`（static-auth-secret）临时凭证需要服务端按 HMAC 现算，当前不支持。
 
 ## HTTP 接口
 
@@ -104,10 +116,16 @@ open http://127.0.0.1:8090/player/
 | 会话 | `POST /api/sessions`、`GET /api/sessions`、`GET /api/sessions/{id}`、`POST /{id}/heartbeat`、`POST /{id}/stop`、`POST /{id}/ticket` |
 | 钱包 | `GET /api/wallet`、`POST /api/wallet/recharge` |
 | 管理端 | `stats`、`games` CRUD、`nodes` CRUD + `/{id}/health` + `/{id}/pool`、`sessions` + `kill` + `agent-command`、`users` + `PUT` + `wallet`、`orders` |
-| 节点心跳 | `POST /api/admin/nodes/{nodeKey}/heartbeat`（node-agent 调用，`Authorization: Bearer <NodeAgent.Token>`，不走 JWT） |
+| 节点心跳 | `POST /api/admin/nodes/{nodeKey}/heartbeat`（node-agent 调用，`Authorization: Bearer <该节点独立令牌>`，不走 JWT） |
 
 `GET /api/admin/stats` 的字段：`onlineSessions`、`todaySessions`、`todayRevenueCents`、`userCount`、
 `onlineNodes`、`nodeCount`、`gameCount`、`avgDurationSeconds`。
+
+管理端列表接口（`games/nodes/sessions/users/orders/images/deploy-tasks`）支持可选分页：
+`?page=1&pageSize=20`（`page` 从 1 开始，`pageSize` 默认 20、上限 100，非法值返回 400）。
+带 `page` 时返回 `{"items":[...],"total":N,"page":1,"pageSize":20}`，`total` 使用同一过滤条件统计；
+不带 `page` 时保持原有数组响应（`sessions/orders/deploy-tasks` 仍支持旧 `limit`），
+供总览、下拉选项等需要全量的调用方继续使用。过滤条件（`status/keyword/category/kind/nodeId`）与分页同时生效。
 
 ## 关键设计
 
@@ -212,17 +230,22 @@ cg-agent.exe --signaling ws://127.0.0.1:8443/ws --session CG202612130001 --token
    查询 `GET {agentUrl}/api/vms`；找到该 `vmName` 且状态为 `ready/allocated` 后先 launch，
    成功再置 `running`、`startedAt=now`。超过 `ReadyTimeoutSeconds` 置 `failed` 并释放节点并发
    （兜底协程也会清理进程重启后遗留的 `creating` 会话）。
-4. 其他状态码或网络错误：置 `failed`、释放节点并发、返回 **502 / code 50200**，不产生扣费。
+4. 分配失败：网络错误 / 超时 / 5xx / 响应不可解析时，节点可能已完成分配但控制面没拿到 `vmName`，
+   先用 `sessionNo` 调 `POST {agentUrl}/api/vms/release-by-session {"sessionId":...,"reset":true}`
+   兜底回收（best effort，固定 3 秒超时，失败只记日志），再置 `failed`、释放节点并发、返回
+   **502 / code 50200**，不产生扣费。节点明确 4xx 拒绝（池满/池未配置）不会留下已分配实例，不调用兜底。
 5. 停止 / 管理员 kill / 90 秒心跳超时统一结算后，异步 `POST {agentUrl}/api/vms/{vmName}/release`
-   `{"reset":true}`；释放失败只记日志，不影响会话关闭。
+   `{"reset":true}`；释放失败只记日志，不影响会话关闭。202 轮询超时、launch 失败且会话没有
+   `vmName` 时，额外按 `sessionNo` 调一次 `release-by-session`；节点侧幂等，与按名释放重复也安全。
 
 #### 8.1 节点心跳
 
 `POST /api/admin/nodes/{nodeKey}/heartbeat`
 
-- Header `Authorization: Bearer <NodeAgent.Token>`；控制面用 `subtle.ConstantTimeCompare` 做常量时间
-  比较，未配置令牌或令牌不匹配一律 **401 / code 40100**（该接口不走管理端 JWT，由 node-agent 调用）。
-- `nodeKey` 先按数字节点 ID 查，找不到再按 `agent_key`，最后按 `name`；仍找不到返回 404。
+- Header `Authorization: Bearer <该节点独立令牌>`：控制面先按令牌 SHA-256 哈希定位节点；未配置/不匹配
+  一律 **401 / code 40100**（该接口不走管理端 JWT，由 node-agent 调用）。
+- `nodeKey` 必须是令牌对应节点的数字 ID、`agent_key` 或 `name`，否则 **403 / code 40300**；
+  仅全局 `NodeAgent.Token` 回退模式才按 key 查节点（目标节点已配置独立令牌时仍拒绝）。
 - Body `{"activeSessions":2,"capacity":8,"status":"degraded"}`；三个字段都可选，未传保持原值。
   `status` 只接受 `online/degraded/offline`（`degraded` 不参与新会话调度），`capacity` 需在 1-1000，
   `activeSessions` 不能为负；每次心跳更新 `lastHeartbeatAt`。成功返回 `{"node":{...}}`。
@@ -273,7 +296,12 @@ cg-agent.exe --signaling ws://127.0.0.1:8443/ws --session CG202612130001 --token
 
 ## 验证记录
 
-`go build ./cloudgame/control/...`、`go vet ./cloudgame/control/...` 均通过（无 unit test，按任务约束）。
+`go build ./cloudgame/control/...`、`go vet ./cloudgame/control/...` 均通过。
+
+`go test ./cloudgame/control/...` 覆盖分配超时兜底：用 httptest 假 node-agent 模拟“节点已分配但
+响应晚于控制面超时”，断言分配失败被判定为结果不确定、控制面随后收到 `release-by-session` 且
+节点池恢复 `ready`；同时覆盖 4xx 不触发兜底、`failCreatingSession` 在 `vmName` 为空时按
+`sessionNo` 回收、202 轮询超时同时触发按名与按会话释放。
 
 实际启动 `go run ./cloudgame/control -f cloudgame/control/etc/control.yaml`，用 curl 走完整链路。
 验证过程中曾有一个同仓库调试 mock 临时占用 8090 的 IPv4 回环，那一轮请求走 `http://[::1]:8090`
@@ -410,7 +438,7 @@ Wallet.DemoRecharge=false         -> POST /api/wallet/recharge HTTP 403 code=403
 - [ ] 预授权真正冻结资金（`wallets.frozen_cents` 目前恒 0）：当前用“未结算会话 prepaid_cents 之和”
       做等价额度校验，未实现冻结/解冻与对账。
 - [ ] 令牌吊销/黑名单：`ticket` 只会重签，旧令牌在 TTL 内仍可用。
-- [ ] 分页与时间范围过滤（`users/sessions/orders` 目前只支持 limit）。
+- [ ] 时间范围过滤（`users/sessions/orders` 已支持 `page/pageSize`，按时间筛选尚未实现）。
 - [ ] Prometheus 指标与结构化审计日志（管理员调账目前只写钱包流水）。
 
 ## 风险与已知限制
@@ -424,6 +452,6 @@ Wallet.DemoRecharge=false         -> POST /api/wallet/recharge HTTP 403 code=403
   生产必须设置 `CG_ENV=production` 并通过环境变量注入随机密钥（否则启动即拒绝），同时走 HTTPS。
 - **agent 命令含令牌**：命令接口会把 agent 令牌返回给管理员，日志/剪贴板可能泄漏，需限制后台访问。
 - **静态播放页**：`http.FileServer` 只做只读静态托管，不鉴权；播放令牌本身有 TTL，页面可公开访问。
-- **心跳令牌全局共享**：`NodeAgent.Token` 是所有 node-agent 共用的共享密钥，任一节点泄露即可
-  伪造其他节点的心跳（并发/容量/状态）；生产建议按节点签发并支持轮换。
+- **节点令牌轮换**：每个节点使用独立令牌（数据库只存 SHA-256），跨节点领取/回报/心跳均 403；
+  更换令牌需在管理端重置并在 node-agent 同步 `Token`，轮换窗口内旧令牌立即失效。
 - **端口冲突**：`0.0.0.0:8090` 是固定端口，本机若已有调试 mock 占用 IPv4 回环，开发联调需先停掉它。

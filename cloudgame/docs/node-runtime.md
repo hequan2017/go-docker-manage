@@ -30,6 +30,9 @@ C:\cg\
 差分链：`disk.vhdx → games\<game>.vhdx → system.vhdx`。
 改父盘/换镜像必须关机；GPU-P VM **不能**用 Hyper-V checkpoint。
 
+镜像目录（L0 + `meta.json` + L1）由 `host-windows/gpu-p/Export-GoldenImage.ps1` 生成，
+母盘完整流程与 `meta.json` 字段见 [pc-farm.md](pc-farm.md) 第 3.4 节。
+
 ## 3. VM 规格（每路）
 
 ```powershell
@@ -93,6 +96,25 @@ guest 脚本做：
 
 触发条件：每 20 局、单局 > 2 小时、软重置失败、agent 异常、镜像版本变化。
 
+### 6.3 租约回收（控制面分配超时）
+
+`POST /api/vms` 里的 `sessionId` 同时是本次分配的租约标识：VM 一旦进入 `allocated` 就绑定该
+`sessionId`，直到释放。控制面可能因网络超时、连接中断或网关 5xx 拿不到 `vmName`，但节点侧
+其实已经分配成功；没有兜底时实例会一直停在 `allocated`，占用 `MaxVMs` 名额并让池逐步“泄漏”。
+
+回收接口：`POST /api/vms/release-by-session`，body `{"sessionId":"...","reset":true}`。
+
+- 节点按 `VM.SessionID` 查找实例，复用 `release` 的状态机、软/硬重置阈值与 `reset=false` 销毁语义；
+- 找不到绑定该会话的 VM 返回 404（已释放或从未分配）；已 `ready` 但绑定仍在时返回 `noop`；
+  `creating` 返回 202 `cancel_create`（创建完成后回池）；`resetting` 返回 202 `reset_in_progress`；
+- 幂等，可安全重复调用；与 `POST /api/vms/{name}/release` 并发也不会二次重置。
+
+控制面在分配网络错误/超时/5xx、202 轮询超时、launch 失败且没有 `vmName` 时，用 `sessionNo`
+调用该接口（best effort，3 秒超时，失败只记日志）；原有的按 `vmName` 释放保持不变。
+
+租约**不设节点侧过期时间**：控制面是会话生命周期的权威，节点不按时间自动回收 `allocated`，
+避免把慢启动或控制面短暂不可用期间的正常会话误释放。
+
 ## 7. 预热池
 
 - 按 `(imageId, gameId)` 维护 `PrewarmCount`（默认 2）台 `ready`。
@@ -109,6 +131,7 @@ guest 脚本做：
 | 软重置超时 | 转硬重置 |
 | guest agent 不在 | 硬重置；连续失败告警 |
 | 差分盘损坏 | 删除重建，记录事件 |
+| 控制面分配超时但节点已 `allocated` | 控制面调 `POST /api/vms/release-by-session` 按 `sessionId` 回收；节点侧幂等 |
 
 ## 9. 观测
 
@@ -121,6 +144,7 @@ guest 脚本做：
 |---|---|---|
 | 查看池 | GET /api/pool | ready/allocated/上限 |
 | 分配 | POST /api/vms | 池空则现场创建 |
+| 按会话释放 | POST /api/vms/release-by-session | 分配超时/5xx 时凭 `sessionId` 兜底回收 |
 | 释放 | POST /api/vms/{name}/release | 默认软重置回池 |
 | 硬重置 | POST /api/vms/{name}/reset?hard=1 | 后台执行 |
 | 销毁 | DELETE /api/vms/{name} | 删 VM + 差分盘 |

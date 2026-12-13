@@ -22,6 +22,8 @@ constexpr size_t kMaxToasts = 4;
 // 创建会话要等节点分配虚拟机并在 guest 内拉起 agent（节点代理默认超时 5s + 拉起 15s），
 // 因此单独放宽接收超时，避免服务端已建好会话而客户端误报失败。
 constexpr int kCreateSessionTimeoutMs = 35000;
+// 演示充值单次上限（分），与控制面 maxRechargeCents 保持一致。
+constexpr long long kMaxRechargeCents = 1000000;
 
 struct UserInfo {
   std::wstring username;
@@ -65,6 +67,45 @@ long long ParseId(const std::wstring& text) {
   long long value = wcstoll(text.c_str(), &end, 10);
   if (end == text.c_str()) return 0;
   return value;
+}
+
+// 服务端时间字符串截成“YYYY-MM-DD HH:MM”展示；时区沿用服务端返回值，
+// 避免客户端本地时区与服务器不一致时把流水时间算歪。
+std::wstring IsoToDisplayTime(const std::wstring& iso) {
+  std::wstring s = TrimW(iso);
+  if (s.size() < 16) return s;
+  if (s[4] != L'-' || s[7] != L'-' || s[13] != L':') return s;
+  std::wstring out = s.substr(0, 16);
+  if (out[10] == L'T' || out[10] == L't') out[10] = L' ';
+  return out;
+}
+
+// 把“元”文本解析成分：最多两位小数、不接受千分位/符号。
+// 例：100 → 10000，12.3 → 1230，0.05 → 5。
+bool ParseYuanToCents(const std::wstring& text, long long& cents) {
+  const std::wstring s = TrimW(text);
+  if (s.empty()) return false;
+  long long whole = 0;
+  size_t i = 0;
+  size_t wholeDigits = 0;
+  for (; i < s.size() && s[i] >= L'0' && s[i] <= L'9'; ++i) {
+    if (++wholeDigits > 9) return false;
+    whole = whole * 10 + (s[i] - L'0');
+  }
+  if (wholeDigits == 0) return false;
+  long long frac = 0;
+  if (i < s.size() && s[i] == L'.') {
+    ++i;
+    size_t fracDigits = 0;
+    for (; i < s.size() && s[i] >= L'0' && s[i] <= L'9'; ++i) {
+      if (++fracDigits > 2) return false;
+      frac = frac * 10 + (s[i] - L'0');
+    }
+    if (fracDigits == 1) frac *= 10;  // “12.3” = 12 元 30 分
+  }
+  if (i != s.size()) return false;
+  cents = whole * 100 + frac;
+  return true;
 }
 
 bool ParseUserValue(const json::Value& value, UserInfo& out) {
@@ -124,7 +165,8 @@ bool App::Init(HINSTANCE instance) {
   quality_ = config_.quality;
   if (!IsAllowedQuality(quality_)) quality_ = kDefaultQuality;
 
-  serverEdit_.placeholder = L"http://127.0.0.1:8090";
+  // 提示用“服务器地址”而不是写死端口：同一客户端可连本机、局域网或反代地址。
+  serverEdit_.placeholder = L"控制面服务器地址（http/https）";
   serverEdit_.maxLen = 256;
   userEdit_.placeholder = L"请输入账号";
   userEdit_.maxLen = 64;
@@ -133,6 +175,8 @@ bool App::Init(HINSTANCE instance) {
   passEdit_.password = true;
   nickEdit_.placeholder = L"昵称，可留空";
   nickEdit_.maxLen = 64;
+  rechargeEdit_.placeholder = L"例如 100";
+  rechargeEdit_.maxLen = 12;
 
   serverEdit_.SetText(config_.serverUrl);
   userEdit_.SetText(config_.lastUsername);
@@ -396,7 +440,13 @@ void App::OnTimer(UINT_PTR id) {
 }
 
 void App::OnWheel(float xDip, float yDip, float delta) {
-  if (modal_ != ModalKind::None) return;  // 弹窗打开时禁止滚动背后的列表
+  if (modal_ == ModalKind::Wallet) {
+    SyncModel();
+    ui_.Layout(model_);
+    if (ui_.WheelWallet(xDip, yDip, delta)) Invalidate();
+    return;
+  }
+  if (modal_ != ModalKind::None) return;  // 其它弹窗打开时禁止滚动背后的列表
   SyncModel();
   ui_.Layout(model_);
   if (ui_.Wheel(xDip, yDip, delta)) Invalidate();
@@ -435,10 +485,32 @@ void App::OnLeftDown(float xDip, float yDip) {
     const bool insidePanel =
         xDip >= panel.left && xDip <= panel.right && yDip >= panel.top && yDip <= panel.bottom;
     if (id.empty() && !insidePanel) {
-      if (!modalBusy_) CloseModal();
+      if (modal_ == ModalKind::Recharge) {
+        // 点充值对话框外只退回钱包，避免把整层弹窗一起关掉。
+        if (!inflightRecharge_) BackFromRecharge();
+      } else if (modal_ == ModalKind::Wallet) {
+        CloseModal();
+      } else if (!modalBusy_) {
+        CloseModal();
+      }
       return;
     }
     if (id.empty()) return;
+    if (Ui::IsEditId(id)) {
+      FocusEdit(id);
+      EditState* edit = EditById(id);
+      D2D1_RECT_F rect{};
+      if (edit && ui_.InputRect(id, rect)) {
+        const std::wstring shown =
+            edit->password ? std::wstring(edit->text.size(), L'•') : edit->text;
+        edit->caret = ui_.CaretIndexAt(shown, rect, xDip);
+      }
+      caretVisible_ = true;
+      pressedId_.clear();
+      ui_.SetPressed(std::string());
+      Invalidate();
+      return;
+    }
     pressedId_ = id;
     ui_.SetPressed(id);
     Invalidate();
@@ -479,8 +551,25 @@ void App::OnLeftUp(float xDip, float yDip) {
 }
 
 void App::OnChar(wchar_t ch) {
-  if (modal_ != ModalKind::None) return;
   if (ch < 32 || ch == 127) return;
+  if (modal_ == ModalKind::Recharge) {
+    if (inflightRecharge_) return;
+    EditState* edit = FocusedEdit();
+    if (!edit) return;
+    // 金额只接受数字与一个小数点，具体位数/上限在提交时统一校验。
+    if (ch >= L'0' && ch <= L'9') {
+      edit->Insert(ch);
+    } else if (ch == L'.' && !edit->text.empty() &&
+               edit->text.find(L'.') == std::wstring::npos && edit->text.size() < 9) {
+      edit->Insert(ch);
+    } else {
+      return;
+    }
+    caretVisible_ = true;
+    Invalidate();
+    return;
+  }
+  if (modal_ != ModalKind::None) return;
   EditState* edit = FocusedEdit();
   if (!edit) return;
   edit->Insert(ch);
@@ -489,6 +578,27 @@ void App::OnChar(wchar_t ch) {
 }
 
 void App::OnKeyDown(WPARAM key) {
+  if (modal_ == ModalKind::Recharge) {
+    if (key == VK_ESCAPE) {
+      if (!inflightRecharge_) BackFromRecharge();
+      return;
+    }
+    if (key == VK_RETURN) {
+      if (!inflightRecharge_) SubmitRecharge();
+      return;
+    }
+    if (inflightRecharge_) return;
+    HandleEditKey(key);
+    return;
+  }
+  if (modal_ == ModalKind::Wallet) {
+    if (key == VK_ESCAPE) {
+      CloseModal();
+    } else if (key == VK_F5 && !inflightWallet_) {
+      LoadWallet();
+    }
+    return;
+  }
   if (modal_ != ModalKind::None) {
     if (modalBusy_) return;  // 请求进行中不允许取消，避免误以为没提交
     if (key == VK_ESCAPE) {
@@ -510,8 +620,13 @@ void App::OnKeyDown(WPARAM key) {
     if (page_ == Page::Lobby) RefreshAll();
     return;
   }
+  HandleEditKey(key);
+}
+
+// 输入框通用编辑键；返回 false 表示不是编辑键，交给调用方继续处理。
+bool App::HandleEditKey(WPARAM key) {
   EditState* edit = FocusedEdit();
-  if (!edit) return;
+  if (!edit) return false;
   const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
   switch (key) {
     case VK_BACK:
@@ -533,10 +648,11 @@ void App::OnKeyDown(WPARAM key) {
       edit->End();
       break;
     default:
-      return;
+      return false;
   }
   caretVisible_ = true;
   Invalidate();
+  return true;
 }
 
 void App::OnCursor() {
@@ -579,6 +695,18 @@ void App::OnAction(const std::string& id) {
     RefreshAll();
   } else if (id == "btn:logout") {
     DoLogout(L"已退出登录", false);
+  } else if (id == "btn:wallet") {
+    OpenWalletModal();
+  } else if (id == "btn:wallet:refresh") {
+    LoadWallet();
+  } else if (id == "btn:wallet:recharge") {
+    OpenRechargeModal();
+  } else if (id == "btn:wallet:close") {
+    CloseModal();
+  } else if (id == "btn:recharge:cancel") {
+    BackFromRecharge();
+  } else if (id == "btn:recharge:confirm") {
+    SubmitRecharge();
   } else if (HasPrefix(id, "btn:filter:")) {
     activeCategory_ = ToWide(id.substr(std::strlen("btn:filter:")));
     ui_.ResetScroll();
@@ -607,6 +735,9 @@ void App::OnAction(const std::string& id) {
     if (modal_ == ModalKind::ConfirmStop && !inflightStop_) {
       StopSession(modalSessionId_);
     }
+  } else if (HasPrefix(id, "btn:resume:")) {
+    // 只对 running 会话生效；服务端状态已变化时由 ticket 的 409 兜底。
+    ResumeSession(ParseId(ToWide(id.substr(std::strlen("btn:resume:")))));
   } else if (HasPrefix(id, "btn:stop:")) {
     const long long sessionId = ParseId(ToWide(id.substr(std::strlen("btn:stop:"))));
     for (const auto& row : sessions_) {
@@ -626,6 +757,7 @@ EditState* App::EditById(const std::string& id) {
   if (id == "input:user") return &userEdit_;
   if (id == "input:pass") return &passEdit_;
   if (id == "input:nick") return &nickEdit_;
+  if (id == "input:recharge") return &rechargeEdit_;
   return nullptr;
 }
 
@@ -639,6 +771,7 @@ void App::FocusEdit(const std::string& id) {
   userEdit_.focused = (id == "input:user");
   passEdit_.focused = (id == "input:pass");
   nickEdit_.focused = (id == "input:nick");
+  rechargeEdit_.focused = (id == "input:recharge");
 }
 
 std::vector<std::string> App::TabOrder() const {
@@ -732,6 +865,7 @@ void App::SubmitAuth() {
   inflightSessions_ = false;
   inflightCreate_ = false;
   inflightStop_ = false;
+  resumeSessionId_ = 0;
   booting_ = false;
   loginError_.clear();
   if (registerMode_) {
@@ -837,6 +971,8 @@ void App::EnterLobby(const json::Value& user) {
   page_ = Page::Lobby;
   tab_ = LobbyTab::Games;
   modal_ = ModalKind::None;
+  // 同一进程内换账号登录时，丢弃上一个账号的钱包缓存（余额/流水/充值开关）。
+  ClearWallet();
   registerMode_ = false;
   loginError_.clear();
   loginInfo_.clear();
@@ -935,6 +1071,7 @@ void App::DoLogout(const std::wstring& reason, bool expired) {
   role_.clear();
   balanceCents_ = 0;
   balanceKnown_ = false;
+  ClearWallet();
   games_.clear();
   categories_.clear();
   sessions_.clear();
@@ -950,6 +1087,7 @@ void App::DoLogout(const std::wstring& reason, bool expired) {
   inflightSessions_ = false;
   inflightCreate_ = false;
   inflightStop_ = false;
+  resumeSessionId_ = 0;
   booting_ = false;
   busy_ = false;
   loginError_ = expired ? reason : std::wstring();
@@ -1033,6 +1171,286 @@ void App::RefreshAll() {
   LoadSessions();
 }
 
+// ---------------- 钱包 ----------------
+
+void App::OpenWalletModal() {
+  if (page_ != Page::Lobby) return;
+  modal_ = ModalKind::Wallet;
+  modalBusy_ = false;
+  rechargeError_.clear();
+  rechargeEdit_.SetText(std::wstring());
+  FocusEdit(std::string());
+  ui_.ResetWalletScroll();
+  SyncModel();
+  Invalidate();
+  LoadWallet();
+}
+
+void App::LoadWallet() {
+  if (page_ != Page::Lobby || inflightWallet_) return;
+  inflightWallet_ = true;
+  walletError_.clear();
+  UpdateBusy();
+  Invalidate();
+
+  const unsigned long long gen = generation_;
+  api_.Get(L"/api/wallet", [this, gen](const HttpResponse& resp) {
+    if (gen != generation_) {
+      inflightWallet_ = false;
+      return;
+    }
+    inflightWallet_ = false;
+    const Reply reply = Decode(resp);
+    if (!reply.ok) {
+      if (reply.status == 401) {
+        DoLogout(L"登录已过期，请重新登录", true);
+        return;
+      }
+      walletError_ = reply.message;
+      ShowToast(L"加载钱包失败：" + reply.message, true);
+      UpdateBusy();
+      Invalidate();
+      return;
+    }
+    ParseWallet(reply.data);
+    walletLoaded_ = true;
+    walletError_.clear();
+    UpdateBusy();
+    SyncModel();
+    Invalidate();
+    // 钱包接口不返回演示充值开关，首次成功后探测一次（结果只影响按钮显隐）。
+    if (!demoRechargeKnown_) ProbeDemoRecharge();
+  });
+}
+
+// 解析 GET /api/wallet 与 POST /api/wallet/recharge 的返回：
+// 顶层即钱包视图，兼容包一层 wallet 的写法；金额单位全部是分。
+void App::ParseWallet(const json::Value& data) {
+  const json::Value* wallet = &data;
+  const json::Value* nested = data.Find("wallet");
+  if (nested && nested->IsObject()) wallet = nested;
+
+  auto find = [&](const char* key) -> const json::Value* {
+    const json::Value* value = wallet->Find(key);
+    if (!value) value = data.Find(key);
+    return value;
+  };
+
+  const json::Value* balance = find("balanceCents");
+  if (balance && balance->IsNumber()) {
+    balanceCents_ = balance->AsInt64(balanceCents_);
+    balanceKnown_ = true;
+  }
+  const json::Value* frozen = find("frozenCents");
+  if (frozen && frozen->IsNumber()) walletFrozenCents_ = frozen->AsInt64(walletFrozenCents_);
+  const json::Value* totalRecharge = find("totalRechargeCents");
+  if (totalRecharge && totalRecharge->IsNumber()) {
+    walletTotalRechargeCents_ = totalRecharge->AsInt64(walletTotalRechargeCents_);
+  }
+  const json::Value* totalConsume = find("totalConsumeCents");
+  if (totalConsume && totalConsume->IsNumber()) {
+    walletTotalConsumeCents_ = totalConsume->AsInt64(walletTotalConsumeCents_);
+  }
+
+  // 服务端若在钱包响应里直接给出开关就优先采用；没有则走 ProbeDemoRecharge。
+  for (const char* key : {"demoRecharge", "demoRechargeEnabled"}) {
+    const json::Value* flag = find(key);
+    if (!flag) continue;
+    bool enabled = true;
+    if (flag->IsBool()) {
+      enabled = flag->AsBool(true);
+    } else if (flag->IsNumber()) {
+      enabled = flag->AsInt64(0) != 0;
+    } else {
+      continue;
+    }
+    demoRechargeOff_ = !enabled;
+    demoRechargeKnown_ = true;
+    break;
+  }
+
+  const json::Value* list = nullptr;
+  for (const char* key : {"transactions", "items", "list", "rows"}) {
+    const json::Value* value = find(key);
+    if (value && value->IsArray()) {
+      list = value;
+      break;
+    }
+  }
+  if (!list && data.IsArray()) list = &data;
+
+  walletTx_.clear();
+  if (!list) return;
+  walletTx_.reserve(list->items().size());
+  for (const auto& item : list->items()) {
+    if (!item.IsObject()) continue;
+    WalletTx tx;
+    tx.id = item.GetInt64("id", 0);
+    tx.type = ToWide(item.GetString("type"));
+    tx.amountCents = item.GetInt64("amountCents", 0);
+    tx.balanceAfterCents = item.GetInt64("balanceAfterCents", 0);
+    tx.remark = ToWide(item.GetString("remark"));
+    tx.time = IsoToDisplayTime(ToWide(item.GetString("createdAt")));
+    walletTx_.push_back(tx);
+  }
+}
+
+// 演示充值开关探测：关闭时服务端先判开关返回 403，不再校验金额；
+// 开启时才会因为金额为 0 返回 400。因此 0 分请求不产生流水，可安全用于探测。
+void App::ProbeDemoRecharge() {
+  if (demoRechargeKnown_ || inflightProbe_ || page_ != Page::Lobby) return;
+  inflightProbe_ = true;
+  const unsigned long long gen = generation_;
+  json::Value body = json::Value::MakeObject();
+  body.Set("amountCents", json::Value::MakeNumber(0));
+  api_.Post(L"/api/wallet/recharge", json::Stringify(body),
+            [this, gen](const HttpResponse& resp) {
+              if (gen != generation_) {
+                inflightProbe_ = false;
+                return;
+              }
+              inflightProbe_ = false;
+              if (!resp.networkOk) return;
+              if (resp.status == 401) {
+                DoLogout(L"登录已过期，请重新登录", true);
+                return;
+              }
+              if (resp.status == 403) {
+                demoRechargeOff_ = true;
+                demoRechargeKnown_ = true;
+                // 探测结果晚于用户点击时，把已经打开的充值对话框收回钱包，
+                // 避免继续展示一个必然 403 的入口。
+                if (modal_ == ModalKind::Recharge && !inflightRecharge_) {
+                  modal_ = ModalKind::Wallet;
+                  rechargeError_.clear();
+                  rechargeEdit_.SetText(std::wstring());
+                  FocusEdit(std::string());
+                }
+                Invalidate();
+              } else if (resp.status == 400) {
+                demoRechargeOff_ = false;
+                demoRechargeKnown_ = true;
+              }
+            });
+}
+
+void App::OpenRechargeModal() {
+  if (modal_ != ModalKind::Wallet || demoRechargeOff_) return;
+  modal_ = ModalKind::Recharge;
+  rechargeError_.clear();
+  rechargeEdit_.SetText(std::wstring());
+  FocusEdit("input:recharge");
+  caretVisible_ = true;
+  Invalidate();
+}
+
+void App::BackFromRecharge() {
+  if (modal_ != ModalKind::Recharge || inflightRecharge_) return;
+  modal_ = ModalKind::Wallet;
+  rechargeError_.clear();
+  rechargeEdit_.SetText(std::wstring());
+  FocusEdit(std::string());
+  Invalidate();
+}
+
+void App::SubmitRecharge() {
+  if (modal_ != ModalKind::Recharge || inflightRecharge_ || page_ != Page::Lobby) return;
+  const std::wstring text = TrimW(rechargeEdit_.text);
+  if (text.empty()) {
+    rechargeError_ = L"请输入充值金额";
+    Invalidate();
+    return;
+  }
+  long long cents = 0;
+  if (!ParseYuanToCents(text, cents)) {
+    rechargeError_ = L"金额格式不正确，最多两位小数";
+    Invalidate();
+    return;
+  }
+  if (cents <= 0) {
+    rechargeError_ = L"充值金额必须大于 0";
+    Invalidate();
+    return;
+  }
+  if (cents > kMaxRechargeCents) {
+    rechargeError_ = L"单次充值上限为 " + FormatMoneyW(kMaxRechargeCents);
+    Invalidate();
+    return;
+  }
+
+  inflightRecharge_ = true;
+  rechargeError_.clear();
+  UpdateBusy();
+  Invalidate();
+
+  const unsigned long long gen = generation_;
+  json::Value body = json::Value::MakeObject();
+  body.Set("amountCents", json::Value::MakeNumber(static_cast<double>(cents)));
+  api_.Post(L"/api/wallet/recharge", json::Stringify(body),
+            [this, gen, cents](const HttpResponse& resp) {
+              if (gen != generation_) {
+                inflightRecharge_ = false;
+                return;
+              }
+              inflightRecharge_ = false;
+              const Reply reply = Decode(resp);
+              if (!reply.ok) {
+                if (reply.status == 401) {
+                  DoLogout(L"登录已过期，请重新登录", true);
+                  return;
+                }
+                if (reply.status == 403) {
+                  // 控制面关闭演示充值：隐藏入口并回到钱包，不再让用户反复试。
+                  demoRechargeOff_ = true;
+                  demoRechargeKnown_ = true;
+                  modal_ = ModalKind::Wallet;
+                  rechargeError_.clear();
+                  rechargeEdit_.SetText(std::wstring());
+                  FocusEdit(std::string());
+                  ShowToast(L"演示充值已关闭", true);
+                  UpdateBusy();
+                  Invalidate();
+                  return;
+                }
+                rechargeError_ = L"充值失败：" + reply.message;
+                ShowToast(L"充值失败：" + reply.message, true);
+                UpdateBusy();
+                Invalidate();
+                return;
+              }
+              // 充值接口直接返回最新钱包视图，可同时刷新余额与流水。
+              ParseWallet(reply.data);
+              walletLoaded_ = true;
+              walletError_.clear();
+              modal_ = ModalKind::Wallet;
+              rechargeError_.clear();
+              rechargeEdit_.SetText(std::wstring());
+              FocusEdit(std::string());
+              ShowToast(L"充值成功，已到账 " + FormatMoneyW(cents), false);
+              UpdateBusy();
+              SyncModel();
+              Invalidate();
+            });
+}
+
+// 退出登录时清空钱包缓存（余额、流水、开关探测结果、充值输入）。
+void App::ClearWallet() {
+  walletTx_.clear();
+  walletLoaded_ = false;
+  walletError_.clear();
+  walletFrozenCents_ = 0;
+  walletTotalRechargeCents_ = 0;
+  walletTotalConsumeCents_ = 0;
+  demoRechargeKnown_ = false;
+  demoRechargeOff_ = false;
+  inflightWallet_ = false;
+  inflightRecharge_ = false;
+  inflightProbe_ = false;
+  rechargeError_.clear();
+  rechargeEdit_.SetText(std::wstring());
+  rechargeEdit_.focused = false;
+}
+
 // ---------------- 数据解析 ----------------
 
 void App::ParseGames(const json::Value& data) {
@@ -1109,6 +1527,9 @@ void App::CloseModal() {
   modalGameName_.clear();
   modalSessionId_ = 0;
   modalSessionLabel_.clear();
+  rechargeError_.clear();
+  rechargeEdit_.SetText(std::wstring());
+  if (focusId_ == "input:recharge") FocusEdit(std::string());
   Invalidate();
 }
 
@@ -1214,6 +1635,91 @@ void App::StopSession(long long sessionId) {
               CloseModal();
               LoadSessions();
               LoadMe(false);
+              UpdateBusy();
+              Invalidate();
+            });
+}
+
+// 重新进入已有会话：ticket 只重签播放令牌，不改变会话状态；拿到新令牌后再拉起播放器。
+// 关掉播放器窗口后会话仍在 running，这条路径避免用户只能等 90 秒无心跳自动结算。
+void App::ResumeSession(long long sessionId) {
+  if (resumeSessionId_ != 0 || sessionId <= 0 || page_ != Page::Lobby) return;
+
+  std::wstring sessionNo;
+  for (const auto& row : sessions_) {
+    if (row.id == sessionId) {
+      sessionNo = row.sessionNo;
+      break;
+    }
+  }
+
+  resumeSessionId_ = sessionId;
+  UpdateBusy();
+  Invalidate();
+
+  const unsigned long long gen = generation_;
+  api_.Post(L"/api/sessions/" + std::to_wstring(sessionId) + L"/ticket", "{}",
+            [this, gen, sessionId, sessionNo](const HttpResponse& resp) {
+              if (gen != generation_) {
+                resumeSessionId_ = 0;
+                return;
+              }
+              resumeSessionId_ = 0;
+              const Reply reply = Decode(resp);
+              if (!reply.ok) {
+                if (reply.status == 401) {
+                  DoLogout(L"登录已过期，请重新登录", true);
+                  return;
+                }
+                if (reply.status == 409) {
+                  // 会话已被结束/自动结算：刷新列表，让按钮立即消失。
+                  ShowToast(L"会话已结束，无法继续：" + reply.message, true);
+                  LoadSessions();
+                } else {
+                  ShowToast(L"重连失败：" + reply.message, true);
+                }
+                UpdateBusy();
+                Invalidate();
+                return;
+              }
+
+              // 控制面返回平铺 {wsUrl,token}；兼容包一层 stream 的写法。
+              const json::Value* stream = reply.data.Find("stream");
+              const json::Value* source = (stream && stream->IsObject()) ? stream : &reply.data;
+              const std::wstring wsUrl = ToWide(source->GetString("wsUrl"));
+              const std::wstring token = ToWide(source->GetString("token"));
+
+              std::wstring no = sessionNo;
+              if (no.empty()) {
+                // 列表可能在请求期间刷新过，回调里再找一次；ticket 本身不返回 sessionNo。
+                for (const auto& row : sessions_) {
+                  if (row.id == sessionId) {
+                    no = row.sessionNo;
+                    break;
+                  }
+                }
+              }
+              if (wsUrl.empty() || token.empty()) {
+                ShowToast(L"服务器未返回完整的播放凭证（wsUrl/token），请刷新列表后重试", true);
+                UpdateBusy();
+                Invalidate();
+                return;
+              }
+              if (no.empty()) {
+                ShowToast(L"未找到会话信息，已刷新列表，请重新点击「继续」", true);
+                LoadSessions();
+                UpdateBusy();
+                Invalidate();
+                return;
+              }
+
+              std::wstring command;
+              if (LaunchPlayer(wsUrl, no, token, sessionId, command)) {
+                ShowToast(L"会话 " + no + L" 已恢复，播放器已启动", false);
+              } else {
+                ShowToast(L"会话 " + no + L" 已恢复，请手动启动播放器", true);
+              }
+              LoadSessions();
               UpdateBusy();
               Invalidate();
             });
@@ -1434,6 +1940,19 @@ void App::SyncModel() {
     }
   }
   model_.sessionsError = sessionsError_;
+  model_.resumeSessionId = resumeSessionId_;
+
+  model_.walletTx = walletTx_;
+  model_.walletLoaded = walletLoaded_;
+  model_.walletDemoRechargeOff = demoRechargeOff_;
+  model_.walletFrozenCents = walletFrozenCents_;
+  model_.walletTotalRechargeCents = walletTotalRechargeCents_;
+  model_.walletTotalConsumeCents = walletTotalConsumeCents_;
+  model_.walletError = walletError_;
+  model_.walletBusy = inflightWallet_;
+  model_.rechargeEdit = &rechargeEdit_;
+  model_.rechargeError = rechargeError_;
+  model_.rechargeBusy = inflightRecharge_;
 
   model_.modalGameId = modalGameId_;
   model_.modalGameName = modalGameName_;
@@ -1449,11 +1968,18 @@ void App::SyncModel() {
 
 void App::UpdateBusy() {
   busy_ = inflightAuth_ || inflightMe_ || inflightGames_ || inflightSessions_ ||
-          inflightCreate_ || inflightStop_ || booting_;
+          inflightCreate_ || inflightStop_ || resumeSessionId_ != 0 || inflightWallet_ ||
+          inflightRecharge_ || booting_;
   if (inflightCreate_) {
     busyText_ = L"创建会话…";
   } else if (inflightStop_) {
     busyText_ = L"结束会话…";
+  } else if (resumeSessionId_ != 0) {
+    busyText_ = L"重连会话…";
+  } else if (inflightRecharge_) {
+    busyText_ = L"充值中…";
+  } else if (inflightWallet_) {
+    busyText_ = L"加载钱包…";
   } else if (inflightAuth_) {
     busyText_ = registerMode_ ? L"注册中…" : L"登录中…";
   } else if (inflightGames_) {

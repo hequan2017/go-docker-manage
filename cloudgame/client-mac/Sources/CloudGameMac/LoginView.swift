@@ -19,7 +19,7 @@ final class LoginFormModel: ObservableObject {
     @Published var nickname = ""
 }
 
-/// 登录 / 注册页：服务器地址可编辑，登录后令牌写入 UserDefaults。
+/// 登录 / 注册页：服务器地址可编辑，登录后 JWT 写入 macOS 钥匙串（Keychain）。
 struct LoginView: View {
     @EnvironmentObject private var app: AppState
     @StateObject private var form = LoginFormModel()
@@ -106,6 +106,13 @@ struct LoginView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if let warning = app.credentialWarning {
+                Label(warning, systemImage: "key.slash")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button(action: submit) {
                 HStack(spacing: 8) {
                     if app.isBusy {
@@ -120,6 +127,9 @@ struct LoginView: View {
             .disabled(app.isBusy)
 
             Text("演示账号：demo / demo123（管理员：admin / admin123）")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text("登录令牌保存在 macOS 钥匙串（Keychain），不写入 UserDefaults。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

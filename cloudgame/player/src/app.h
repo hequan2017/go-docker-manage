@@ -128,6 +128,8 @@ class App {
   OverlayStats BuildOverlayStats();
   void ApplyPendingResize();
   void SetDecoderName(const std::string& name);
+  // D3D11 设备丢失后重建 ID3D11Device/交换链；失败时更新状态并返回 false（由 Run 退出）。
+  bool RecoverRenderer(const char* reason);
 
 #if CG_ENABLE_WEBRTC
   // 调用前必须持有 webrtc_mutex_。
@@ -174,6 +176,9 @@ class App {
   std::atomic<uint64_t> webrtc_reset_generation_{0};
   std::atomic<bool> webrtc_negotiated_{false};     // 本代是否已协商过（决定新 offer 是否必须重建）
   std::atomic<uint64_t> webrtc_generation_{0};     // 接收端代际，用于丢弃旧实例的迟到回调
+  // ICE failed / peer-left 清理后等待新 offer/stream-info 的截止时间（0 = 未启动）。
+  // 超时仍无新 offer/stream-info 时主动断开 WS 触发信令重连，避免永久停在“等待新的 offer”。
+  std::atomic<int64_t> webrtc_offer_wait_deadline_us_{0};
 #endif
 
   std::thread decode_thread_;
@@ -248,6 +253,9 @@ class App {
   bool pending_resize_ = false;
   int pending_width_ = 0;
   int pending_height_ = 0;
+  // D3D11 设备丢失恢复：每秒最多尝试一次，整个进程最多重建 kMaxDeviceRecoveries 次。
+  int64_t last_device_recover_ms_ = 0;
+  int device_recover_count_ = 0;
 };
 
 }  // namespace cg

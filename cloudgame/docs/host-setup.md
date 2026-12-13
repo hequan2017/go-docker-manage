@@ -30,6 +30,8 @@
 3. 安装游戏与 launcher，逐个游戏验证：无边框窗口、1080p60、独占全屏是否可切。
 4. `validate.ps1`：输出可交付检查表（GPU/编码器/会话/分辨率/网络）。
 5. 多开时执行 `gpu-p/New-GameVm.ps1` 创建带 GPU 分区的 VM，并在 VM 内重复 2–4 步。
+6. 母盘（模板 VM → 只读 L0 → L1）：`gpu-p/New-GoldenVm.ps1` 建模板，客户机内 `guest/prepare-golden.ps1 -CheckOnly`
+   自检并 `-Sysprep`，宿主机 `gpu-p/Export-GoldenImage.ps1` 导出；完整流程见 [pc-farm.md](pc-farm.md) 第 3 节。
 
 ## 4. Windows 客户机 / 会话内清单
 
@@ -69,6 +71,8 @@
 | `validate.ps1` | 第 3 节第 4 步 | 交付验收：可执行文件、8443 端口、编码会话、显示模式、PCIe、网卡、电源、GPU-P/DDA，输出 JSON + 表格，退出码 0/1 | 否（VM 检查需提权） | 否 |
 | `gpu-p/New-GameVm.ps1` | 第 3 节第 5 步 | 建 GPU-P 分区 VM 或 DDA 独占 VM，复制宿主机 NVIDIA 驱动；破坏性操作需 `-Confirm` | 是 | 是 |
 | `gpu-p/Remove-GameVm.ps1` | 收尾 | 先关机再摘 GPU 分区/DDA 设备后删 VM，默认保留 VHDX | 是 | 是 |
+| `gpu-p/New-GoldenVm.ps1` | 母盘第 1 步（[pc-farm.md](pc-farm.md) 第 3 节） | 建黄金镜像模板 VM：Gen2、固定内存、可选 GPU-P、挂 Windows ISO、空白系统盘；不自动装系统 | 是 | 是 |
+| `gpu-p/Export-GoldenImage.ps1` | 母盘第 4–5 步 | 导出只读 L0（复制 + 只读 + SHA-256 + `meta.json`），可选 `-CreateGameLayer` 建 L1；覆盖类操作需 `-Confirm` | 是 | 是 |
 
 执行顺序（首次部署）：
 

@@ -46,7 +46,7 @@ Auth:
   TokenTTLSeconds: 600               # 默认令牌有效期，最大 24 小时
 
 AllowedOrigins: []                   # 浏览器来源白名单；空 = 允许全部
-IceServers:                          # ready 与 /api/ice 下发的 STUN/TURN
+IceServers:                          # ready 与 /api/ice 下发的 STUN/TURN；可用 CG_ICE_SERVERS 覆盖
   - urls:
       - "stun:stun.l.google.com:19302"
 
@@ -58,6 +58,15 @@ Log:
 - `AllowedOrigins` 非空时同时约束 CORS 与 WebSocket 的 `Origin` 校验（支持单项 `*`）；
   不填则允许全部，方便局域网直连与 C++ 客户端调试。
 - `IceServers` 字段名与浏览器 `RTCIceServer` 一致；局域网阶段可整段注释掉，客户端会收到 `[]`。
+- `CG_ICE_SERVERS` 用 JSON 数组覆盖上面的列表（空字符串不覆盖，继续用 YAML；`[]` 表示显式清空）：
+
+  ```bash
+  export CG_ICE_SERVERS='[{"urls":["turn:turn.example.com:3478?transport=udp"],"username":"cloudgame","credential":"<TURN_PASSWORD>"}]'
+  ```
+
+  每项 `urls` 不能为空，scheme 只允许 `stun` / `turn` / `turns`；
+  非法 JSON 或非法 scheme 启动时直接退出并打印中文原因。TURN 凭据用 coturn 的长期凭证
+  （静态用户名密码）；`TURN_SECRET`（static-auth-secret）临时凭证需要 HMAC 现算，当前不支持。
 
 ## 令牌
 

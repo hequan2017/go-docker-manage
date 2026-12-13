@@ -1,12 +1,13 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import ListPager from '../components/ListPager.vue'
 import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
-import { asList, tagList } from '../utils/data'
+import { asPage, tagList } from '../utils/data'
 import {
   CATEGORY_OPTIONS,
   categoryLabel,
@@ -22,6 +23,11 @@ const games = ref([])
 const loadError = ref('')
 const keyword = ref('')
 const categoryFilter = ref('')
+// 服务端分页：page 从 1 开始，默认 20/页；老接口返回数组时 paged=false，不显示分页器。
+const paging = reactive({ page: 1, pageSize: 20, total: 0, paged: false })
+let keywordTimer = null
+// 请求序号：筛选条件连续变化时只采用最后一次请求的结果，避免慢请求覆盖新数据。
+let loadSeq = 0
 
 const dialogVisible = ref(false)
 const dialogMode = ref('create')
@@ -84,29 +90,9 @@ const categoryOptions = computed(() => {
   return [...map.entries()].map(([value, label]) => ({ value, label }))
 })
 
-const filteredGames = computed(() => {
-  const key = keyword.value.trim().toLowerCase()
-  return games.value.filter((game) => {
-    if (categoryFilter.value && game.category !== categoryFilter.value) return false
-    if (!key) return true
-    const haystack = [
-      game.name,
-      game.publisher,
-      game.platform,
-      game.category,
-      game.description,
-      ...tagList(game.tags),
-    ]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase()
-    return haystack.includes(key)
-  })
-})
-
 const summary = computed(() => {
   const online = games.value.filter((game) => isOnlineStatus(game.status)).length
-  return { total: games.value.length, online, offline: games.value.length - online }
+  return { total: paging.total, online, offline: games.value.length - online }
 })
 
 const COVER_GRADIENTS = [
@@ -135,19 +121,57 @@ function firstChar(name) {
   return String(name || '游').slice(0, 1)
 }
 
-async function load() {
-  if (loading.value) return
+async function load({ silent = false } = {}) {
+  const seq = ++loadSeq
   loading.value = true
-  loadError.value = ''
+  if (!silent) loadError.value = ''
   try {
-    games.value = asList(await adminApi.games())
+    const params = { page: paging.page, pageSize: paging.pageSize }
+    const key = keyword.value.trim()
+    if (key) params.keyword = key
+    if (categoryFilter.value) params.category = categoryFilter.value
+    const data = await adminApi.games(params, silent ? { silent: true } : {})
+    if (seq !== loadSeq) return
+    const page = asPage(data, paging.pageSize)
+    games.value = page.items
+    paging.total = page.total
+    paging.paged = page.paged
+    if (page.paged) paging.page = page.page
   } catch (error) {
     // 提示由 axios 拦截器统一处理
-    loadError.value = '游戏列表加载失败：' + (error.bizMessage || '未知错误')
+    if (seq === loadSeq && !silent) {
+      loadError.value = '游戏列表加载失败：' + (error.bizMessage || '未知错误')
+    }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
+
+function reloadFromFirstPage() {
+  paging.page = 1
+  load()
+}
+
+function onPageChange(page) {
+  if (page === paging.page) return
+  paging.page = page
+  load()
+}
+
+function onPageSizeChange(pageSize) {
+  if (pageSize === paging.pageSize) return
+  paging.pageSize = pageSize
+  paging.page = 1
+  load()
+}
+
+watch(categoryFilter, reloadFromFirstPage)
+
+// 关键字输入做 300ms 防抖：筛选变化后回到第 1 页重新查 total。
+watch(keyword, () => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(reloadFromFirstPage, 300)
+})
 
 function openCreate() {
   dialogMode.value = 'create'
@@ -285,6 +309,10 @@ async function remove(row) {
 }
 
 onMounted(load)
+
+onBeforeUnmount(() => {
+  if (keywordTimer) clearTimeout(keywordTimer)
+})
 </script>
 
 <template>
@@ -323,12 +351,12 @@ onMounted(load)
           <el-option v-for="item in categoryOptions" :key="item.value" :label="item.label" :value="item.value" />
         </el-select>
         <span class="summary muted small">
-          共 {{ summary.total }} 款 · 上架 {{ summary.online }} · 下架 {{ summary.offline }}
+          共 {{ summary.total }} 款 · 本页上架 {{ summary.online }} · 下架 {{ summary.offline }}
         </span>
         <div class="spacer" />
       </div>
 
-      <el-table v-loading="loading" :data="filteredGames" style="width: 100%">
+      <el-table v-loading="loading" :data="games" style="width: 100%">
         <el-table-column label="游戏" min-width="240">
           <template #default="{ row }">
             <div class="game-cell">
@@ -387,9 +415,24 @@ onMounted(load)
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty description="暂时没有游戏，点击右上角新建" :image-size="80" />
+          <el-empty
+            :description="
+              keyword.trim() || categoryFilter ? '当前筛选条件下没有游戏' : '暂时没有游戏，点击右上角新建'
+            "
+            :image-size="80"
+          />
         </template>
       </el-table>
+
+      <ListPager
+        :paged="paging.paged"
+        :total="paging.total"
+        :page="paging.page"
+        :page-size="paging.pageSize"
+        :disabled="loading"
+        @page-change="onPageChange"
+        @size-change="onPageSizeChange"
+      />
     </section>
 
     <el-dialog

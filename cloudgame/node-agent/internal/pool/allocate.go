@@ -186,7 +186,8 @@ func (p *Pool) pickReadyLocked(imageID, gameID string) *VM {
 	var best *VM
 	var bestTime time.Time
 	for _, vm := range p.vms {
-		if vm.State != StateReady || vm.ImageID != imageID || vm.GameID != gameID {
+		// draining 实例即将销毁，绝不能再分配给新会话。
+		if vm.State != StateReady || vm.Draining || vm.ImageID != imageID || vm.GameID != gameID {
 			continue
 		}
 		t := vm.CreatedAt
@@ -218,6 +219,55 @@ func (p *Pool) Release(ctx context.Context, name string, reset bool) (*ReleaseRe
 // 避免控制面延迟到达的释放请求误伤已经复用同一实例的新会话。
 func (p *Pool) ReleaseSession(ctx context.Context, name string, reset bool, sessionID string) (*ReleaseResult, error) {
 	return p.release(ctx, name, reset, sessionID)
+}
+
+// ReleaseBySession 按会话号查找并释放虚拟机，供控制面在分配超时/502 拿不到 vmName 时兜底回收。
+//
+// 背景：控制面 POST /api/vms 在网络超时或网关 5xx 时无法得知节点是否已完成分配，
+// 节点侧可能已经把实例置为 allocated 且绑定了 sessionId，但控制面没有 vmName 可以调用
+// POST /api/vms/{name}/release，实例就会一直停在 allocated 无人释放。
+//
+// 幂等语义：
+//   - 找不到绑定该会话的虚拟机返回 ErrVMNotFound（HTTP 404）；说明已释放或从未分配；
+//   - 已回到 ready 返回 action=noop；
+//   - 正在重置返回 reset_in_progress，不会触发第二次重置；
+//   - reset=false 时丢弃会话盘并销毁重建，与其他释放接口一致。
+func (p *Pool) ReleaseBySession(ctx context.Context, sessionID string, reset bool) (*ReleaseResult, error) {
+	start := p.now()
+	sessionID = trimSpace(sessionID)
+	if sessionID == "" {
+		return nil, fmt.Errorf("%w：sessionId 不能为空", ErrInvalidArgument)
+	}
+	if len(sessionID) > 128 {
+		return nil, fmt.Errorf("%w：sessionId 长度不能超过 128", ErrInvalidArgument)
+	}
+
+	p.mu.Lock()
+	name := ""
+	for _, vm := range p.vms {
+		if vm.SessionID == sessionID {
+			name = vm.Name
+			break
+		}
+	}
+	p.mu.Unlock()
+	if name == "" {
+		return nil, fmt.Errorf("%w：没有绑定会话 %s 的虚拟机", ErrVMNotFound, sessionID)
+	}
+
+	// 查找与释放之间实例可能已被释放并复用给新会话：带期望会话标识调用，
+	// 归属不一致时按“该会话的虚拟机已不存在”处理，绝不误伤新会话。
+	result, err := p.release(ctx, name, reset, sessionID)
+	if errors.Is(err, ErrSessionMismatch) {
+		return nil, fmt.Errorf("%w：会话 %s 的虚拟机已释放", ErrVMNotFound, sessionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if result != nil {
+		result.Elapsed = p.now().Sub(start)
+	}
+	return result, nil
 }
 
 func (p *Pool) release(ctx context.Context, name string, reset bool, expectSessionID string) (*ReleaseResult, error) {
@@ -260,7 +310,7 @@ func (p *Pool) release(ctx context.Context, name string, reset bool, expectSessi
 		p.mu.Unlock()
 		return &ReleaseResult{VM: result, Action: "reset_in_progress", Accepted: true, Elapsed: p.now().Sub(start)}, nil
 	}
-	draining := p.isDrainingLocked(vm.ImageID, vm.GameID)
+	draining := p.isDrainingLocked(vm.ImageID, vm.GameID) || vm.Draining
 	if vm.State == StateReady && !draining {
 		// 重复释放：实例已经回到池中（也可能刚被下一个会话复用），不能再重置或销毁。
 		result := *vm

@@ -105,7 +105,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/admin/deploy-tasks/{id}", s.admin(s.handleAdminGetDeployTask))
 	mux.HandleFunc("POST /api/admin/deploy-tasks/{id}/retry", s.admin(s.handleAdminRetryDeployTask))
 
-	// PC Farm：节点代理（共享令牌 X-Node-Token，不走 JWT）。
+	// PC Farm：节点代理（每节点独立令牌 X-Node-Token，不走 JWT）。
 	mux.HandleFunc("GET /api/node-agent/tasks", s.nodeAgentAuth(s.handleNodeAgentFetchTask))
 	mux.HandleFunc("POST /api/node-agent/tasks/{id}/result", s.nodeAgentAuth(s.handleNodeAgentTaskResult))
 

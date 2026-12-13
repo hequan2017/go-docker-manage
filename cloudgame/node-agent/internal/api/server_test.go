@@ -31,6 +31,8 @@ type fakeBackend struct {
 	hardResets  int
 	destroys    int
 	createCalls int
+	// createWait 非 nil 时 Create 会阻塞到该通道关闭或 ctx 取消，用于测试“创建中按会话释放”。
+	createWait chan struct{}
 }
 
 func newFakeBackend() *fakeBackend {
@@ -42,8 +44,18 @@ func (f *fakeBackend) EnsureDifferencingDisk(ctx context.Context, parentPath, di
 }
 func (f *fakeBackend) Create(ctx context.Context, spec hyperv.VMSpec) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.createCalls++
+	wait := f.createWait
+	f.mu.Unlock()
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.vms[spec.Name] = &fakeVM{state: hyperv.VMStateRunning, l2: spec.L2Path}
 	return nil
 }

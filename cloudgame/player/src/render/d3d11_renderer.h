@@ -5,7 +5,9 @@
 //     否则 sync interval 0（不等待垂直同步），优先降低端到端延迟；
 //   - NV12 用两张纹理承载：Y 平面 R8，UV 平面 R8G8。相比单张 DXGI_FORMAT_NV12
 //     纹理，Map 的行距/平面偏移语义在各家驱动上更明确；
-//   - 窗口 resize 时重建后备缓冲（由 App 在 WM_SIZE 后调用 Resize）。
+//   - 窗口 resize 时重建后备缓冲（由 App 在 WM_SIZE 后调用 Resize）；
+//   - D3D11 设备丢失（DXGI_ERROR_DEVICE_REMOVED/RESET/HUNG）不再在 Present 里空转：
+//     只标记 device_lost_，由 App 调用 RecoverFromDeviceLost 重建设备/交换链，重建失败则退出。
 #pragma once
 
 #include <windows.h>
@@ -44,6 +46,9 @@ class D3D11Renderer {
   void ClearBlack();
   bool Present();
 
+  // 设备丢失后重建 ID3D11Device + 交换链 + 管线；连续失败超过上限后返回 false（由 App 退出）。
+  bool RecoverFromDeviceLost(std::string* error);
+
   bool device_lost() const { return device_lost_; }
   bool tearing_supported() const { return tearing_supported_; }
   ID3D11Device* device() const { return device_; }
@@ -61,12 +66,20 @@ class D3D11Renderer {
   bool CreateVideoTextures(int width, int height, std::string* error);
   void ReleaseBackbufferViews();
   void ReleaseVideoTextures();
+  // 释放所有与设备相关的 COM 对象（保留 hwnd_/尺寸），供设备重建与 Shutdown 复用。
+  void ReleaseDeviceResources();
+  // 只重建交换链与后备缓冲视图（设备仍可用时的 ResizeBuffers 降级路径）。
+  bool RebuildSwapChain(int width, int height, std::string* error);
+  void MarkDeviceLost(long hr, const char* reason);
 
   HWND hwnd_ = nullptr;
   int width_ = 0;
   int height_ = 0;
   bool tearing_supported_ = false;
   bool device_lost_ = false;
+  int recovery_attempts_ = 0;    // 连续重建次数：成功清零，超过上限交给 App 退出
+  int present_failures_ = 0;     // 连续 Present 失败次数（非设备丢失错误）
+  uint64_t last_present_log_ms_ = 0;
   std::string adapter_name_;
 
   ID3D11Device* device_ = nullptr;

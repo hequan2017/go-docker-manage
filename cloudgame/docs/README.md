@@ -7,6 +7,7 @@
 3. [串流协议](protocol.md) → [vRTC 设计](vrtc-design.md) → [对标云天](cloudsky-reference.md)
 4. [控制面 API](control-api.md) → [PC Farm API](pc-farm-api.md) → [控制面与节点整合](integration.md)
 5. [联调手册](bringup.md) → [PC Farm 与镜像](pc-farm.md)
+6. [生产化上线](production.md)（域名/TLS/wss/TURN）
 
 ## 全量列表
 
@@ -20,10 +21,12 @@
 | [cpp-review.md](cpp-review.md) | agent/player 跨端一致性审查（P0/P1 与实机验证清单） |
 | [go-review.md](go-review.md) | control/signaling/node-agent 安全与一致性审查 |
 | [host-setup.md](host-setup.md) | Windows 宿主机准备、GPU-P/DDA、4K144 档位、网络调优 |
-| [integration.md](integration.md) | 节点心跳与 VM 内拉起 agent 的接口契约 |
-| [node-runtime.md](node-runtime.md) | 三层磁盘、池状态机、软/硬重置、预热补池 |
+| [integration.md](integration.md) | 节点心跳、VM 分配/拉起、分配超时兜底释放的接口契约 |
+| [node-runtime.md](node-runtime.md) | 三层磁盘、池状态机、软/硬重置、预热补池、租约回收 |
 | [pc-farm.md](pc-farm.md) | 镜像分层、重装 vs 回滚、快速启动、管理面能力 |
 | [pc-farm-api.md](pc-farm-api.md) | 镜像登记、部署任务、节点代理领取/回报接口 |
+| [production.md](production.md) | 域名与证书、443 TLS 终止、wss 客户端改造、TURN 带宽与防火墙 |
+| [ci.md](ci.md) | CI 四个 job 覆盖范围、Windows 构建边界与本地复现 |
 | [security.md](security.md) | 密钥注入、演示开关、网络边界、上线检查清单 |
 | [audit/README.md](audit/README.md) | 八个组件的全功能复检报告索引 |
 | [protocol.md](protocol.md) | 信令消息、令牌、UDP 媒体封装、输入事件、统计字段 |

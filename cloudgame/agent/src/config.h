@@ -35,6 +35,7 @@ struct Config {
   uint16_t udp_port = 0;   // 0 表示由系统分配
   bool audio = true;
   bool input = true;
+  bool cursor = true;      // 是否把系统光标合成进画面（--no-cursor 关闭）
   int fps_limit = 0;       // 0 表示与 --fps 相同
   TransportMode transport = TransportMode::kUdp;
   bool zero_copy = false;
