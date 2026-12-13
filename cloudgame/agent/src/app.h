@@ -1,0 +1,99 @@
+// 生命周期与线程编排：
+//   WS 收线程（WsClient 内部）→ 信令处理 → 启动/停止媒体
+//   采集线程 → 有界帧队列(3) → 发送线程 → ITransport（UDP 或 WebRTC）
+//   音频线程（WASAPI 回环 → PushAudio）
+//   统计线程（每 1s 发 stats，3s 发 ping）
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "adapt/quality_tiers.h"
+#include "audio/wasapi_loopback.h"
+#include "capture/dxgi_capture.h"
+#include "capture/frame_queue.h"
+#include "config.h"
+#include "input/input_injector.h"
+#include "metrics/metrics.h"
+#include "net/ws_client.h"
+#include "transport/transport.h"
+#include "util/mini_json.h"
+
+namespace cg {
+
+class App {
+ public:
+  explicit App(Config config);
+  ~App();
+
+  int Run();
+
+ private:
+  void OnWsOpen();
+  void OnWsText(const std::string& text);
+  void OnWsBinary(const uint8_t* data, size_t len);
+  void OnWsClosed(const std::string& reason);
+
+  void HandleReady(const json::Value& message);
+  void HandleClientReady(const json::Value& message);
+  void HandlePeerJoined(const json::Value& message);
+  void HandleRequestKeyframe();
+  void HandlePing(const json::Value& message);
+  void HandlePong(const json::Value& message);
+
+  void StartTransport(const std::vector<IceServerConfig>& ice_servers);
+  void StartMedia();
+  void StopMedia();
+  void SendStreamInfo();
+  void SendJson(const std::string& text);
+  void RequestQuit(const std::string& reason);
+
+  void CaptureLoop();
+  void SendLoop();
+  void AudioLoop();
+  void StatsLoop();
+
+  StreamDescriptor BuildDescriptor() const;
+  std::unique_ptr<ITransport> CreateTransport();
+
+  // 成员顺序决定初始化顺序：config_ -> metrics_ -> ws_ -> ...
+  Config config_;
+  Metrics metrics_;
+  net::WsClient ws_;
+  InputInjector input_;
+  FrameQueue frame_queue_;
+  std::unique_ptr<ITransport> transport_;
+  DxgiCapture capture_;
+  WasapiLoopback audio_;
+  AdaptiveController adaptive_;
+  std::vector<IceServerConfig> ice_servers_;
+
+  std::mutex media_mutex_;  // 串行化 StartMedia/StopMedia（ws 线程与主线程都会触发）
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> media_started_{false};
+  std::atomic<bool> transport_started_{false};
+
+  std::mutex quit_mutex_;
+  std::condition_variable quit_cv_;
+  bool quit_ = false;
+  std::string quit_reason_;
+  int exit_code_ = 0;
+
+  std::thread capture_thread_;
+  std::thread send_thread_;
+  std::thread audio_thread_;
+  std::thread stats_thread_;
+
+  std::string peer_host_;
+  uint16_t peer_port_ = 0;
+  bool peer_address_ready_ = false;
+};
+
+}  // namespace cg

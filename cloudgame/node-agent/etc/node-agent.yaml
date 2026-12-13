@@ -1,0 +1,80 @@
+# 云游戏 Windows 节点代理（node-agent）配置示例。
+# 所有相对路径都会按进程工作目录转绝对路径；以 Windows 服务方式运行时请全部写绝对路径。
+# 磁盘布局见 cloudgame/docs/node-runtime.md。
+
+Name: cloudgame-node-agent
+ListenOn: 0.0.0.0:8091
+
+# 节点标识：控制面心跳、虚拟机名前缀都会用到，同一控制面下必须唯一。
+NodeID: node-1
+NodeName: 华东-1
+
+# 数据根目录：images/、sessions/、pool.json、logs/ 都在这里。
+VMRoot: C:\cg
+# 以下路径默认由 VMRoot 推导，需要分盘存放时再显式配置。
+# ImagesRoot: C:\cg\images
+# SessionsRoot: C:\cg\sessions
+# PoolStatePath: C:\cg\pool.json
+
+# 默认镜像：<VMRoot>\images\<ImageID>\system.vhdx 是 L0 系统盘。
+ImageID: win11-base
+# 默认游戏：<VMRoot>\images\<ImageID>\games\<GameID>.vhdx 是 L1 差分盘（父盘 L0）。
+GameID: default
+# 兼容旧配置：默认镜像的 system.vhdx 不存在时，用这个 VHDX 作为 L0 父盘。
+GoldenImage: ""
+
+# 预热池：不写 Pools 时按 (ImageID, GameID) 建一个默认池。
+# 如需按游戏分别预热，取消下面的注释并按需增加条目（PrewarmCount 必须显式写，0 表示不预热）。
+# Pools:
+#   - ImageID: win11-base
+#     GameID: genshin
+#     PrewarmCount: 2
+#   - ImageID: win11-base
+#     GameID: "lol"
+#     PrewarmCount: 1
+
+# 默认预热池水位与单机上限。
+PrewarmCount: 2
+MaxVMs: 8
+
+# 每台虚拟机规格（GPU-P 要求固定内存，动态内存必须关闭）。
+SwitchName: Default Switch
+CPUs: 8
+MemoryMB: 16384
+EnableGpuPartition: true
+# L1 游戏盘不存在时是否自动创建差分盘（首次联调可为 true，生产建议由镜像流水线生成）。
+AutoCreateGameDisk: true
+
+# 池与重置参数。
+ReconcileSeconds: 2
+HealthCheckSeconds: 15
+MaxConcurrentCreates: 2
+BootTimeoutSeconds: 120
+CommandTimeoutSeconds: 300
+SoftResetTimeoutSeconds: 30
+HardResetEvery: 20
+HardResetSessionSeconds: 7200
+ColdStartEstimateSeconds: 40
+
+# PowerShell Direct 软重置凭据：推荐用 JSON 文件并限制 ACL；也可用 GuestUser/GuestPassword。
+# 未配置凭据时，释放自动退化为硬重置，功能不受影响，只是耗时更长。
+# GuestUser: cgadmin
+# GuestPassword: "请改用 GuestCredentialFile 或环境变量"
+# GuestCredentialFile: C:\cg\guest-credential.json
+ResetScriptPath: C:\cg\reset-session.ps1
+
+# 控制面心跳：ControlURL 为空则关闭上报，失败只记日志。
+# 接入控制面后取消注释并改成实际地址，例如 http://10.0.0.5:8090。
+ControlURL: ""
+Token: ""
+# 入站管理接口共享令牌；非空时 /api/* 需要 Authorization: Bearer <token>。
+APIToken: ""
+HeartbeatSeconds: 10
+
+PowerShellPath: powershell.exe
+VMPrefix: cg
+
+# go-zero 日志。以 Windows 服务方式运行时建议改成 file 模式并写 VMRoot 下的 logs 目录。
+Log:
+  Mode: console
+  Level: info

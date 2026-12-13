@@ -1,0 +1,6 @@
+# validate.ps1 生成的验收报告
+validate-report.json
+
+# 本地临时产物
+*.log
+*.tmp

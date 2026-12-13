@@ -1,0 +1,156 @@
+// 应用主逻辑：窗口与消息循环、登录/注册、大厅数据、会话启动与播放器拉起。
+#pragma once
+
+#include <windows.h>
+
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include "api.h"
+#include "config.h"
+#include "json.h"
+#include "ui.h"
+
+namespace cg {
+
+class App {
+ public:
+  App();
+  ~App();
+
+  bool Init(HINSTANCE instance);
+  int Run();
+
+ private:
+  // 统一的接口返回解析结果。
+  struct Reply {
+    bool ok = false;
+    int status = 0;
+    std::wstring message;
+    json::Value data;
+  };
+
+  static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
+
+  bool CreateMainWindow();
+  void OnPaint();
+  void OnResize(int pixelWidth, int pixelHeight);
+  void OnTimer(UINT_PTR id);
+  void OnWheel(float xDip, float yDip, float delta);
+  void OnMouseMove(float xDip, float yDip);
+  void OnMouseLeave();
+  void OnLeftDown(float xDip, float yDip);
+  void OnLeftUp(float xDip, float yDip);
+  void OnChar(wchar_t ch);
+  void OnKeyDown(WPARAM key);
+  void OnAction(const std::string& id);
+  void OnCursor();
+
+  // 文本输入与焦点
+  EditState* EditById(const std::string& id);
+  EditState* FocusedEdit();
+  void FocusEdit(const std::string& id);
+  std::vector<std::string> TabOrder() const;
+  void CycleFocus(bool backward);
+
+  // 认证
+  void SubmitAuth();
+  void PostLogin(const std::wstring& user, const std::wstring& password);
+  void PostRegister(const std::wstring& user, const std::wstring& password,
+                    const std::wstring& nickname);
+  void EnterLobby(const json::Value& user);
+  void LoadMe(bool boot);
+  void DoLogout(const std::wstring& reason, bool expired);
+
+  // 大厅数据
+  void LoadGames();
+  void LoadSessions();
+  void RefreshAll();
+  void ParseGames(const json::Value& data);
+  void ParseSessions(const json::Value& data);
+
+  // 会话
+  void OpenQualityModal(const GameCard& game);
+  void CloseModal();
+  void StartSession(long long gameId, const std::wstring& quality);
+  void StopSession(long long sessionId);
+
+  bool LaunchPlayer(const std::wstring& wsUrl, const std::wstring& sessionNo,
+                    const std::wstring& token, std::wstring& fullCommand);
+
+  // 辅助
+  Reply Decode(const HttpResponse& response) const;
+  static std::vector<const json::Value*> ExtractList(const json::Value& data,
+                                                     std::initializer_list<const char*> keys);
+  static std::wstring StatusMessage(int status);
+  void SyncModel();
+  void UpdateBusy();
+  void ShowToast(const std::wstring& text, bool error);
+  void TickToasts();
+  void Invalidate();
+  void SaveConfig();
+  void NewGeneration();
+
+  HINSTANCE instance_ = nullptr;
+  HWND hwnd_ = nullptr;
+  Config config_;
+  ApiClient api_;
+  Ui ui_;
+  UiModel model_;
+  EditState serverEdit_;
+  EditState userEdit_;
+  EditState passEdit_;
+  EditState nickEdit_;
+
+  // 页面状态
+  Page page_ = Page::Login;
+  LobbyTab tab_ = LobbyTab::Games;
+  ModalKind modal_ = ModalKind::None;
+  bool registerMode_ = false;
+  std::wstring loginError_;
+  std::wstring loginInfo_;
+
+  // 账户与数据
+  std::wstring nickname_;
+  std::wstring username_;
+  std::wstring role_;
+  long long balanceCents_ = 0;
+  bool balanceKnown_ = false;
+  std::vector<GameCard> games_;
+  std::vector<std::wstring> categories_;
+  std::wstring activeCategory_ = L"全部";
+  std::vector<SessionRow> sessions_;
+  std::wstring sessionsError_;
+
+  // 弹窗
+  long long modalGameId_ = 0;
+  std::wstring modalGameName_;
+  std::wstring quality_ = kDefaultQuality;
+  long long modalSessionId_ = 0;
+  std::wstring modalSessionLabel_;
+
+  std::vector<Toast> toasts_;
+  std::string hoverId_;
+  std::string pressedId_;
+  std::string focusId_;
+
+  bool busy_ = false;
+  bool modalBusy_ = false;
+  std::wstring busyText_;
+  bool inflightAuth_ = false;
+  bool inflightMe_ = false;
+  bool inflightGames_ = false;
+  bool inflightSessions_ = false;
+  bool inflightCreate_ = false;
+  bool inflightStop_ = false;
+  bool booting_ = false;
+  unsigned long long generation_ = 0;
+  unsigned long long nextSessionsPoll_ = 0;
+  bool caretVisible_ = true;
+  float dpiScale_ = 1.0f;
+  std::wstring version_ = L"0.1.0";
+};
+
+}  // namespace cg

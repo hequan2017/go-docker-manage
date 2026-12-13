@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>云游戏播放器</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <div id="stage" class="stage" tabindex="0" aria-label="云游戏画面">
+      <!-- 远端视频由 WebRTC 挂到 srcObject，音频随视频轨一起播放 -->
+      <video id="video" class="video" autoplay playsinline muted></video>
+
+      <!-- 常驻 HUD：FPS / 码率 / RTT / 丢包 / 分辨率 -->
+      <div id="hud" class="hud" aria-live="off">
+        <span class="hud-item"><i>FPS</i><b id="hud-fps">--</b></span>
+        <span class="hud-item"><i>码率</i><b id="hud-bitrate">--</b></span>
+        <span class="hud-item"><i>RTT</i><b id="hud-rtt">--</b></span>
+        <span class="hud-item"><i>丢包</i><b id="hud-loss">0.0%</b></span>
+        <span class="hud-item"><i>分辨率</i><b id="hud-res">--</b></span>
+      </div>
+
+      <!-- F1 展开的详细统计面板 -->
+      <section id="panel" class="panel ui" hidden>
+        <header class="panel-head">
+          <h2>连接统计</h2>
+          <span class="panel-hint">F1 关闭</span>
+        </header>
+        <div id="panel-body" class="panel-body"></div>
+      </section>
+
+      <!-- 未连上媒体时的叠层提示 -->
+      <div id="overlay" class="overlay ui">
+        <div class="overlay-card">
+          <div id="overlay-spinner" class="spinner" aria-hidden="true"></div>
+          <h1 id="overlay-title">等待云端实例</h1>
+          <p id="overlay-desc">正在连接信令服务器…</p>
+          <button id="overlay-retry" class="btn btn-primary" type="button" hidden>重新连接</button>
+        </div>
+      </div>
+
+      <div id="hint" class="hint" hidden>点击画面锁定鼠标 · Esc 释放鼠标 · F1 统计 · F11 全屏</div>
+
+      <div id="toast" class="toast" hidden></div>
+
+      <div id="toolbar" class="toolbar ui">
+        <button id="btn-sound" class="btn" type="button" title="切换声音">🔇 已静音</button>
+        <button id="btn-fullscreen" class="btn" type="button" title="全屏（F11）">⛶ 全屏</button>
+        <button id="btn-reconnect" class="btn" type="button" title="重建信令与媒体连接">⟳ 重连</button>
+      </div>
+    </div>
+  </div>
+  <script src="player.js"></script>
+</body>
+</html>

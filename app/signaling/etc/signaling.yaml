@@ -1,0 +1,23 @@
+# signaling 本地配置：云游戏信令服务（独立 HTTP 服务，不注册 Nacos）
+Name: signaling
+ListenOn: 0.0.0.0:8443
+
+Auth:
+  # 令牌 HMAC 密钥；agent/player 不持有它，只持有签发后的令牌。生产环境务必替换
+  Secret: "dev-stream-secret"
+  # 调用 /api/token、/api/ice 的控制面密钥（请求头 X-Control-Key）
+  ControlKey: "dev-control-key"
+  # 默认令牌有效期（秒）；请求体里的 ttlSeconds 可覆盖，服务端上限 24 小时
+  TokenTTLSeconds: 600
+
+# 允许的浏览器来源；留空表示允许全部（开发默认）。生产填 ["https://console.example.com"]
+AllowedOrigins: []
+
+# 下发给客户端（ready 消息 + /api/ice）的 STUN/TURN 列表；局域网直连可以整段注释掉
+IceServers:
+  - urls:
+      - "stun:stun.l.google.com:19302"
+
+# 日志输出到 stdout（docker logs 查看）
+Log:
+  Mode: console
