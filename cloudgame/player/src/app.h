@@ -24,6 +24,7 @@
 #include "config.h"
 #include "decode/h264_decoder.h"
 #include "input/raw_input.h"
+#include "net/heartbeat.h"
 #include "net/udp_receiver.h"
 #include "net/ws_client.h"
 #include "render/d3d11_renderer.h"
@@ -109,6 +110,8 @@ class App {
   bool TakeFrameForRender(DecodedFrame* frame);
 
   void Tick();
+  void StartHeartbeat();
+  void PollHeartbeat();
   void SendStats(int64_t now_ms);
   void SendPing(int64_t now_ms);
   void RequestKeyframe(const char* reason);
@@ -150,6 +153,7 @@ class App {
   AudioPlayer audio_;
   H264Decoder decoder_;  // 仅 UDP 回退链路，解码线程独占
   WsClient ws_;
+  Heartbeat heartbeat_;  // 可选：控制面会话心跳（未配置 --control 时不启用）
   std::unique_ptr<UdpReceiver> udp_;
 
 #if CG_ENABLE_WEBRTC
@@ -165,6 +169,9 @@ class App {
   // 重建预算/待清理标记。放在 webrtc_mutex_ 之外，便于 WebRTC 回调线程只做原子写。
   std::atomic<int> webrtc_rebuild_budget_{3};
   std::atomic<bool> webrtc_reset_pending_{false};  // peer-left / ICE failed 请求清理，由主线程执行
+  // 发起清理请求时的接收端代际：主线程执行清理前比对，避免把刚收到新 offer 重建好的
+  // PeerConnection 又停掉（ICE failed 的延迟回调 + 新 offer 的竞态）。
+  std::atomic<uint64_t> webrtc_reset_generation_{0};
   std::atomic<bool> webrtc_negotiated_{false};     // 本代是否已协商过（决定新 offer 是否必须重建）
   std::atomic<uint64_t> webrtc_generation_{0};     // 接收端代际，用于丢弃旧实例的迟到回调
 #endif
@@ -202,6 +209,11 @@ class App {
 
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> session_restart_pending_{false};
+  // 心跳回调（心跳线程）只置标记与文本，主线程 Tick 里再更新状态/退出。
+  std::atomic<bool> heartbeat_should_stop_{false};
+  std::atomic<bool> heartbeat_fatal_{false};
+  std::mutex heartbeat_mutex_;
+  std::string heartbeat_message_;
   std::atomic<bool> udp_media_active_{false};
   std::atomic<bool> periodic_timers_running_{false};  // WS 断开时置 false，停掉 1s stats / 2s ping
   std::atomic<bool> force_redraw_{true};

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'v
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList } from '../utils/data'
@@ -15,6 +16,7 @@ const loading = ref(false)
 const saving = ref(false)
 const checkingId = ref(null)
 const nodes = ref([])
+const loadError = ref('')
 const nowTs = ref(Date.now())
 let clockTimer = null
 
@@ -28,7 +30,8 @@ function defaultForm() {
     name: '',
     region: '华东-1',
     host: '',
-    agentPort: 9443,
+    // node-agent 默认监听 8091（cloudgame/node-agent/etc/node-agent.yaml），健康检查探测 host:agentPort。
+    agentPort: 8091,
     agentUrl: '',
     agentKey: '',
     status: 'online',
@@ -142,13 +145,24 @@ function heartbeatMeta(row) {
   }
 }
 
+// 控制面的 activeSessions 是调度权威值；心跳上报值只落在 reportedActiveSessions 用于对账。
+// 两者不一致时在负载列显式提示，避免节点实际已分配 VM 而后台看起来是 0 路。
+function reportedHint(row) {
+  const reported = Number(row?.reportedActiveSessions)
+  const active = Number(row?.activeSessions) || 0
+  if (!Number.isFinite(reported) || reported === active) return ''
+  return '节点自报 ' + reported + ' 路，控制面记录 ' + active + ' 路'
+}
+
 async function load() {
   if (loading.value) return
   loading.value = true
+  loadError.value = ''
   try {
     nodes.value = asList(await adminApi.nodes())
   } catch (error) {
     // 提示由 axios 拦截器统一处理
+    loadError.value = '节点列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     loading.value = false
   }
@@ -169,7 +183,7 @@ function openEdit(row) {
     name: row.name || '',
     region: row.region || '',
     host: row.host || '',
-    agentPort: Number(row.agentPort) || 9443,
+    agentPort: Number(row.agentPort) || 8091,
     agentUrl: row.agentUrl || '',
     agentKey: row.agentKey || '',
     status: row.status || 'offline',
@@ -449,6 +463,8 @@ onBeforeUnmount(() => {
       </template>
     </PageHeader>
 
+    <LoadErrorAlert :message="loadError" />
+
     <section class="surface panel">
       <el-table v-loading="loading" :data="nodes" style="width: 100%">
         <el-table-column label="节点" min-width="150">
@@ -493,6 +509,9 @@ onBeforeUnmount(() => {
                 :show-text="false"
                 :color="usagePercent(row.activeSessions, row.capacity) >= 90 ? '#dc2626' : '#2563eb'"
               />
+              <span v-if="reportedHint(row)" class="reported-hint" :title="reportedHint(row)">
+                自报 {{ row.reportedActiveSessions }} 路
+              </span>
             </div>
           </template>
         </el-table-column>
@@ -890,6 +909,12 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 12.5px;
   color: var(--ink-600);
+}
+
+.reported-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warning);
 }
 
 .heartbeat {

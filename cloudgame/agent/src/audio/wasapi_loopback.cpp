@@ -298,7 +298,10 @@ bool WasapiLoopback::Open(std::string* err) {
 
   AVChannelLayout in_layout;
   av_channel_layout_default(&in_layout, im.format->nChannels);
-  AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+  // 不用 AV_CHANNEL_LAYOUT_STEREO 宏：FFmpeg 6 的该宏含 C99 指定初始化器，
+  // MSVC /std:c++17 下会报 C7555，改用运行时构造（结果等价）。
+  AVChannelLayout out_layout;
+  av_channel_layout_default(&out_layout, kOutChannels);
   const int swr_ret = swr_alloc_set_opts2(&im.swr, &out_layout, AV_SAMPLE_FMT_S16, kOutSampleRate, &in_layout,
                                           in_format, static_cast<int>(im.format->nSamplesPerSec), 0, nullptr);
   if (swr_ret < 0 || !im.swr) {

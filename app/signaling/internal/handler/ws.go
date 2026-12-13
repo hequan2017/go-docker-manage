@@ -113,6 +113,12 @@ func (h *Handler) serveConn(conn *websocket.Conn, claims token.Claims, remote st
 	result := h.hub.Register(c, func(peerCount int) hub.Message {
 		return hub.Message{Kind: hub.FrameText, Data: h.readyMessage(hello, peerCount)}
 	})
+	if result.Rejected {
+		// 服务正在退出：不再入房，直接回 4003，让客户端尽快重连到新实例。
+		logx.Infof("[signaling] 服务退出中，拒绝新连接 remote=%s session=%s role=%s", remote, hello.SessionID, hello.Role)
+		h.writeErrorAndClose(conn, "server_shutdown", "服务正在退出，请稍后重连", closeCodeShutdown)
+		return
+	}
 	logx.Infof("[signaling] 客户端入房 id=%s session=%s role=%s client=%q peers=%d kicked=%v",
 		c.ID, c.SessionID, c.Role, c.Client, result.PeerCount, result.Kicked != nil)
 
@@ -209,6 +215,8 @@ func (h *Handler) readPump(c *hub.Client, conn *websocket.Conn) {
 
 // writePump 写循环：发送队列消息、服务端心跳 ping，并在连接关闭时补发关闭帧。
 func (h *Handler) writePump(c *hub.Client, conn *websocket.Conn) {
+	// 与 Register 的计数配对：写协程是连接的最终关闭者，退出即代表关闭帧已尽力发出。
+	defer h.hub.ConnFinished()
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		ticker.Stop()
@@ -221,6 +229,8 @@ func (h *Handler) writePump(c *hub.Client, conn *websocket.Conn) {
 		case m := <-c.Outbound():
 			if err := writeFrame(conn, m); err != nil {
 				logx.Infof("[signaling] 写消息失败，连接断开 id=%s: %v", c.ID, err)
+				// 写失败可能只是慢客户端临时阻塞；若已进入退出流程，尽量再补一个关闭帧。
+				h.flushAndClose(c, conn)
 				return
 			}
 		case <-ticker.C:
@@ -311,7 +321,8 @@ func (h *Handler) logRelayError(c *hub.Client, err error) {
 	case errors.Is(err, hub.ErrSlowPeer):
 		logx.Errorf("[signaling] 对端写队列已满，已断开连接 session=%s from=%s", c.SessionID, c.Role)
 	case errors.Is(err, hub.ErrPeerClosed):
-		logx.Infof("[signaling] 对端正在关闭，消息丢弃 session=%s from=%s", c.SessionID, c.Role)
+		// 对端关闭后发送方可能继续刷消息，这里降到 debug，避免每个包一行 info 日志。
+		logx.Debugf("[signaling] 对端正在关闭，消息丢弃 session=%s from=%s", c.SessionID, c.Role)
 	default:
 		logx.Infof("[signaling] 转发失败 session=%s from=%s: %v", c.SessionID, c.Role, err)
 	}

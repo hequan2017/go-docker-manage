@@ -25,6 +25,7 @@
 | [pc-farm.md](pc-farm.md) | 镜像分层、重装 vs 回滚、快速启动、管理面能力 |
 | [pc-farm-api.md](pc-farm-api.md) | 镜像登记、部署任务、节点代理领取/回报接口 |
 | [security.md](security.md) | 密钥注入、演示开关、网络边界、上线检查清单 |
+| [audit/README.md](audit/README.md) | 八个组件的全功能复检报告索引 |
 | [protocol.md](protocol.md) | 信令消息、令牌、UDP 媒体封装、输入事件、统计字段 |
 | [vrtc-design.md](vrtc-design.md) | WebRTC 传输、全显卡链路、自适应、时延预算 |
 

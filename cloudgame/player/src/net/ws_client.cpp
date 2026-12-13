@@ -641,6 +641,10 @@ bool WsClient::SendFrame(uint8_t opcode, const void* payload, size_t len) {
 }
 
 bool WsClient::SendCloseFrame(uint16_t code, const std::string& reason) {
+  // RFC6455 7.4.1：1005/1006/1015 是“只能本地使用、禁止出现在线上”的保留码。
+  // 对端发来这些码（例如没有状态码的 close 帧被记为 1005）时，回帧必须换成 1000，
+  // 否则对端会按协议错误（1002）断开，重连日志里会多出一次无意义的“非法关闭码”。
+  if (code == 1005 || code == 1006 || code == 1015) code = 1000;
   uint8_t payload[125] = {};
   size_t length = 0;
   if (code != 0) {

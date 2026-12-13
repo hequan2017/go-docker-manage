@@ -56,6 +56,10 @@ class H264Decoder {
  private:
   bool OpenCodec(bool prefer_hardware, std::string* error);
   void CloseCodec();
+  // 连续失败达到阈值时切换到 FFmpeg 软解，并用软解重解当前压缩包（硬解失败的那一包）。
+  // 返回 -1：未触发回退；0：已切软解但重解失败；1：已切软解且重解成功。
+  int FallbackToSoftware(const uint8_t* data, size_t length, int64_t recv_us, bool keyframe,
+                         std::vector<DecodedFrame>* frames, std::string* error);
   bool DrainFrames(int64_t recv_us, std::vector<DecodedFrame>* frames, std::string* error);
   bool ConvertFrame(AVFrame* frame, int64_t recv_us, DecodedFrame* out, std::string* error);
   bool EnsureScaler(int width, int height, int source_format, std::string* error);

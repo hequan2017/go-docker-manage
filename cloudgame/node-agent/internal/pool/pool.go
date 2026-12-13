@@ -53,6 +53,8 @@ var (
 	ErrPoolNotConfigured = errors.New("镜像/游戏池未配置")
 	// ErrInvalidArgument 参数非法。
 	ErrInvalidArgument = errors.New("请求参数非法")
+	// ErrSessionMismatch 虚拟机当前绑定的会话与请求的会话不一致（防止延迟释放误伤新会话）。
+	ErrSessionMismatch = errors.New("虚拟机已分配给其他会话")
 )
 
 // PoolConfig 一个活动预热池。
@@ -145,6 +147,9 @@ type VM struct {
 	AllocatedAt *time.Time `json:"allocatedAt,omitempty"`
 	// ReadyAt 最近一次回到 ready 的时间（用于最久空闲优先）。
 	ReadyAt *time.Time `json:"readyAt,omitempty"`
+	// ResetAt 最近一次进入 resetting 的时间；巡检判定“重置超时”必须以它为基准，
+	// 不能用 CreatedAt（复用实例的 CreatedAt 可能是几小时前，会把正常硬重置误判为超时并销毁）。
+	ResetAt *time.Time `json:"resetAt,omitempty"`
 	// SessionID 当前会话标识。
 	SessionID string `json:"sessionId,omitempty"`
 	// Resets 自上次硬重置以来的软重置次数。
@@ -223,6 +228,11 @@ type Pool struct {
 
 	lockPath  string
 	lockOwned bool
+
+	// ctx 池级上下文：Close 时取消，用于中断创建/重置/销毁等后台 PowerShell 操作，
+	// 避免服务停止时被 300 秒的命令超时拖住（Windows 服务会被 SCM 强杀，遗留 pool.json.lock）。
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // New 校验参数并构造 Pool；不执行任何 PowerShell 或文件 IO。
@@ -283,6 +293,7 @@ func New(opts Options, backend hyperv.Backend) (*Pool, error) {
 	if now == nil {
 		now = time.Now
 	}
+	poolCtx, poolCancel := context.WithCancel(context.Background())
 	p := &Pool{
 		opts: opts, backend: backend, now: now,
 		pools:     make(map[string]*poolState, len(opts.Pools)),
@@ -291,6 +302,8 @@ func New(opts Options, backend hyperv.Backend) (*Pool, error) {
 		stopCh:    make(chan struct{}),
 		createSem: make(chan struct{}, opts.MaxConcurrentCreates),
 		lockPath:  opts.StatePath + ".lock",
+		ctx:       poolCtx,
+		cancel:    poolCancel,
 	}
 	totalPrewarm := 0
 	for _, cfg := range opts.Pools {
@@ -376,6 +389,8 @@ func (p *Pool) Close() {
 	if p.started {
 		close(p.stopCh)
 	}
+	// 先取消池级上下文，让正在等待开机/重置/销毁的后台操作尽快返回，再等待协程退出。
+	p.cancel()
 	p.mu.Unlock()
 	p.wg.Wait()
 	p.mu.Lock()
@@ -411,7 +426,10 @@ func (p *Pool) statsLocked() Stats {
 			PrewarmCount: ps.config.PrewarmCount,
 			Draining:     ps.draining,
 		}
-		s.PrewarmTarget += ps.config.PrewarmCount
+		// draining 池不再补池，不应计入预热水位。
+		if !ps.draining {
+			s.PrewarmTarget += ps.config.PrewarmCount
+		}
 	}
 	for _, vm := range p.vms {
 		key := poolKey(vm.ImageID, vm.GameID)
@@ -563,4 +581,10 @@ func (p *Pool) ensureImageDisks(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// opContext 派生一个受池级上下文约束的超时上下文。
+// 后台操作必须挂在这里，Close 取消池上下文时才能及时中断 PowerShell 进程。
+func (p *Pool) opContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(p.ctx, timeout)
 }

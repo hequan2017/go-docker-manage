@@ -144,6 +144,33 @@ func TestCreateScriptWithoutGPUAndQuoting(t *testing.T) {
 	}
 }
 
+// TestCreateScriptProtectsExistingVM 创建脚本不能回滚删除非本次创建的虚拟机/磁盘：
+// pool.json 丢失或名称冲突时必须报错退出，而不是把同名实例连盘一起删掉。
+func TestCreateScriptProtectsExistingVM(t *testing.T) {
+	f := &fakeRunner{outputs: []string{"created cg-1"}}
+	c := newTestClient(f)
+	err := c.Create(context.Background(), VMSpec{
+		Name: "cg-1", L0Path: "l0", L1Path: "l1", L2Path: "l2",
+		CPUs: 1, MemoryMB: 512, SwitchName: "s", EnableGPU: false,
+	})
+	if err != nil {
+		t.Fatalf("Create 失败: %v", err)
+	}
+	_, scripts := f.snapshot()
+	s := scripts[0]
+	for _, want := range []string{
+		"$createdVm = $false",
+		"$createdDisk = $false",
+		"VM already exists: ",
+		"if ($createdVm) {",
+		"if ($createdDisk) {",
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("创建脚本缺少 %q\n%s", want, s)
+		}
+	}
+}
+
 func TestStateHeartbeatList(t *testing.T) {
 	f := &fakeRunner{outputs: []string{"Running", "OK", "cg-a|Running\r\ncg-b|Off\r\n", "NotOK: No Contact", "NotExist"}}
 	c := newTestClient(f)

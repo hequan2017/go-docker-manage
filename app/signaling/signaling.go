@@ -21,19 +21,31 @@ import (
 	"github.com/hequan2017/go-docker-manage/app/signaling/internal/hub"
 	"github.com/zeromicro/go-zero/core/conf"
 	"github.com/zeromicro/go-zero/core/logx"
+	"github.com/zeromicro/go-zero/core/proc"
 )
 
 var configFile = flag.String("f", "etc/signaling.yaml", "the config file")
 
+// shutdownDrainWait 优雅退出时等待各连接写协程发出 4003 关闭帧的最长时间。
+// 正常连接会在毫秒级完成；只有阻塞在写上的慢客户端才会接近这个上限。
+const shutdownDrainWait = 3 * time.Second
+
 func main() {
 	flag.Parse()
+
+	// go-zero 的 proc 默认在 5.5s 后向自身补发 SIGTERM 强杀；本服务 HTTP 关停上限 10s，
+	// 再叠加连接排空时间，放宽到 15s，避免优雅退出被提前打断。
+	proc.SetTimeToForceQuit(15 * time.Second)
 
 	var c config.Config
 	conf.MustLoad(*configFile, &c)
 	logx.MustSetup(c.Log)
+	// 先清洗文件配置，再用环境变量覆盖，最后校验必填密钥：
+	// 这样只通过 CG_STREAM_SECRET/CG_CONTROL_KEY 注入的部署也能启动。
+	c.Normalize()
 	applyEnvOverrides(&c)
 
-	if err := c.Validate(); err != nil {
+	if err := c.Check(); err != nil {
 		fmt.Fprintf(os.Stderr, "signaling 配置错误: %v\n", err)
 		os.Exit(1)
 	}
@@ -65,6 +77,9 @@ func main() {
 		os.Exit(1)
 	case <-ctx.Done():
 		logx.Infof("[signaling] 收到退出信号，开始优雅退出")
+		// 恢复默认信号处理：若后续退出流程卡住，go-zero proc 的超时强杀能生效，
+		// 用户再按一次 Ctrl+C 也能立即结束进程。
+		stop()
 	}
 
 	// 先断开所有房间连接，让 agent/player 立刻收到关闭帧；再关闭 HTTP 服务。
@@ -73,6 +88,10 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logx.Errorf("[signaling] 优雅退出超时: %v", err)
+	}
+	// http.Server.Shutdown 不管已劫持的 WebSocket；再等写协程把 4003 关闭帧发出去。
+	if !h.WaitDrained(shutdownDrainWait) {
+		logx.Errorf("[signaling] 仍有连接未在 %s 内关闭，强制退出", shutdownDrainWait)
 	}
 
 	logx.Infof("[signaling] 已退出")

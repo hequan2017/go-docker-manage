@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList } from '../utils/data'
@@ -15,6 +16,8 @@ const keyword = ref('')
 const killingId = ref(null)
 const fetchedAt = ref(0)
 const nowTs = ref(Date.now())
+const loadError = ref('')
+const refreshFailed = ref(false)
 
 // 默认 5 秒拉一次；只要存在 creating 会话就切到 2 秒，尽快看到实例分配结果。
 const REFRESH_INTERVAL_MS = 5000
@@ -22,6 +25,8 @@ const CREATING_REFRESH_INTERVAL_MS = 2000
 let inFlight = false
 let refreshTimer = null
 let clockTimer = null
+// 组件卸载后不再重新安排轮询：定时器回调可能在请求进行中触发，单靠 clearTimeout 兜不住。
+let disposed = false
 
 const STATUS_FILTERS = [
   { value: '', label: '全部' },
@@ -102,12 +107,17 @@ async function load({ silent = false } = {}) {
   if (inFlight) return
   inFlight = true
   if (!silent) loading.value = true
+  if (!silent) loadError.value = ''
   try {
     const data = await adminApi.sessions(undefined, silent ? { silent: true } : {})
     sessions.value = asList(data)
     fetchedAt.value = Date.now()
+    refreshFailed.value = false
+    loadError.value = ''
   } catch (error) {
     // 手动刷新由 axios 拦截器提示；自动刷新保持静默，避免控制面抖动时反复弹窗。
+    if (silent) refreshFailed.value = true
+    else loadError.value = '会话列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     inFlight = false
     if (!silent) loading.value = false
@@ -115,15 +125,18 @@ async function load({ silent = false } = {}) {
 }
 
 function scheduleRefresh() {
+  if (disposed) return
   if (refreshTimer) clearTimeout(refreshTimer)
   const delay = hasCreating.value ? CREATING_REFRESH_INTERVAL_MS : REFRESH_INTERVAL_MS
   refreshTimer = setTimeout(async () => {
     if (!document.hidden) await load({ silent: true })
+    if (disposed) return
     scheduleRefresh()
   }, delay)
 }
 
 function handleVisibility() {
+  if (disposed) return
   if (document.hidden) return
   load({ silent: true })
   scheduleRefresh()
@@ -270,6 +283,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   if (refreshTimer) clearTimeout(refreshTimer)
   if (clockTimer) clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', handleVisibility)
@@ -289,6 +303,8 @@ onBeforeUnmount(() => {
         </el-button>
       </template>
     </PageHeader>
+
+    <LoadErrorAlert :message="loadError" />
 
     <section class="surface panel">
       <div class="toolbar">
@@ -314,6 +330,7 @@ onBeforeUnmount(() => {
           <span class="live-dot" :class="{ fast: hasCreating }"></span>
           自动刷新 {{ hasCreating ? '2s' : '5s' }}{{ hasCreating ? '（有会话创建中）' : '' }}
         </span>
+        <span v-if="refreshFailed" class="refresh-warning">自动刷新失败，控制面可能不可用</span>
       </div>
 
       <el-table v-loading="loading" :data="filteredSessions" style="width: 100%">
@@ -500,6 +517,12 @@ onBeforeUnmount(() => {
   background: var(--warning);
   box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16);
   animation: pulse 1.4s ease-in-out infinite;
+}
+
+.refresh-warning {
+  font-size: 12px;
+  color: var(--warning);
+  white-space: nowrap;
 }
 
 @keyframes pulse {

@@ -98,7 +98,35 @@ curl -s -X POST http://<signaling-ip>:8443/api/token \
 | `--fullscreen` | 启动即无边框全屏 |
 | `--width/--height` | 初始客户区尺寸，默认 1280×720 |
 | `--no-audio` | 关闭音频（WebRTC 模式不播放远端音轨） |
+| `--control <url>` | 控制面地址（http/https），启用会话心跳；需与后两项同时提供 |
+| `--control-token <jwt>` | 控制面用户 JWT（心跳鉴权；**不是** `--token` 的串流令牌） |
+| `--session-id <id>` | 控制面会话数字 id（`/api/sessions/{id}/heartbeat`） |
 | `-h/--help` | 打印用法 |
+
+## 控制面心跳（强烈建议开启）
+
+控制面按心跳计费，并在 `lastHeartbeatAt` 超过 90 秒后自动结算、把会话置为 `closed`
+（`lastError=心跳超时自动结算`）。因此播放端必须每 10 秒调用一次：
+
+```
+POST {control}/api/sessions/{id}/heartbeat
+Authorization: Bearer <控制面用户 JWT>
+{"rttMs":8.2,"fps":59.8,"bitrateKbps":15000,"packetLoss":0.0}
+→ {"code":0,"data":{"remainingSeconds":1690,"shouldStop":false}}
+```
+
+启动器（client-win / client-mac）创建会话后应把三项透传给播放器：
+
+```powershell
+cg-player.exe --signaling ws://... --session <sessionNo> --token <串流令牌> \
+  --control http://127.0.0.1:8090 --control-token <用户 JWT> --session-id <会话数字 id>
+```
+
+- 三项全部缺省时心跳关闭（老命令行行为不变），日志会打印一条告警说明会话会在 90 秒后自动结算；
+- 只提供其中一两项属于配置错误，启动时直接报错（避免运行期才发现）；
+- `shouldStop=true`（欠费/被结算）时播放器发 `bye` 并退出，控制面在心跳超时后完成结算；
+- 心跳 401/403（JWT 过期）只提示不再重试，不影响已经在跑的串流；
+- HTTP 4xx 业务错误（会话不存在/状态不允许）停止心跳，网络类错误按 10 秒间隔重试。
 
 ## 主流程
 
@@ -168,6 +196,7 @@ F1/F9/F11 是本地热键，不上报远端；其余按键/鼠标/滚轮全部�
 - 启动即打印参数；初始化时打印 D3D11 适配器、是否支持 ALLOW_TEARING、H.264 解码器
   选择（`h264(d3d11va)` / `h264(软解)`）、WASAPI 设备与格式。
 - 断线重连、ICE 状态、丢包请求关键帧、解码失败（最多 1 秒一条）都会记录。
+- 控制面心跳失败按 30 秒节流记录（含错误码），恢复后打印一条“已恢复”。
 
 ## 验收方法（1080p60）
 

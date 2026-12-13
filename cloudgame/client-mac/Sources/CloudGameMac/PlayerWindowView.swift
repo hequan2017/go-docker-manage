@@ -9,17 +9,40 @@ struct PlayerWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
+            if let error = model.errorText {
+                errorBanner(error)
+            }
             Divider()
             PlayerWebView(
                 url: model.playerURL,
                 onStats: { stats in model.update(stats: stats) },
-                onEvent: { event, message in model.handle(event: event, message: message) },
+                onEvent: { event, message in
+                    model.handle(event: event, message: message)
+                    // agent 主动 bye 表示会话已终止：立即结束会话并关窗，避免继续心跳计费。
+                    if event == "bye" { onStop() }
+                },
                 onFailure: { message in model.errorText = message }
             )
         }
         .frame(minWidth: 960, minHeight: 600)
         .background(Color.black)
         .preferredColorScheme(.dark)
+    }
+
+    /// 播放页加载失败、信令鉴权失败等错误直接显示在窗口里：
+    /// WKWebView 白屏时用户只能看到这里，不能只靠状态点的颜色。
+    private func errorBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(text)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .foregroundStyle(.red)
+        .background(Color.red.opacity(0.14))
     }
 
     private var header: some View {

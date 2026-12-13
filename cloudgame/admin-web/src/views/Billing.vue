@@ -2,12 +2,14 @@
 import { computed, onMounted, ref } from 'vue'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { asList } from '../utils/data'
 import { formatDateTime, money, signedMoney } from '../utils/format'
 
 const loading = ref(false)
 const orders = ref([])
+const loadError = ref('')
 const limit = ref(100)
 const keyword = ref('')
 
@@ -63,10 +65,12 @@ function amountClass(amount) {
 async function load() {
   if (loading.value) return
   loading.value = true
+  loadError.value = ''
   try {
     orders.value = asList(await adminApi.orders(limit.value))
   } catch (error) {
     // 提示由 axios 拦截器统一处理
+    loadError.value = '计费流水加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     loading.value = false
   }
@@ -93,6 +97,8 @@ onMounted(load)
         </el-button>
       </template>
     </PageHeader>
+
+    <LoadErrorAlert :message="loadError" />
 
     <section class="surface panel">
       <div class="toolbar">

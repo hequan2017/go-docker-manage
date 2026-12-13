@@ -291,7 +291,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		if alloc.Accepted {
 			// 池空：记录虚拟机名与预计时间，后台轮询到 ready/allocated 后再置 running 计费。
 			if markErr := s.markSessionVM(sess, alloc.VMName, alloc.EstimatedReadySeconds); markErr != nil {
-				s.releaseVMAsync(sess.NodeID, alloc.VMName)
+				s.releaseVMAsync(sess.NodeID, alloc.VMName, sess.SessionNo)
 				if errors.Is(markErr, errSessionLost) {
 					writeErr(w, CodeSessionState, "会话已结束，虚拟机已释放")
 				} else {
@@ -306,7 +306,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			// 池命中：先记录虚拟机名（失败回滚时据此释放 VM），再在 guest 内拉起 agent，
 			// 拉起成功后才置 running 开始计费。
 			if markErr := s.markSessionVM(sess, alloc.VMName, 0); markErr != nil {
-				s.releaseVMAsync(sess.NodeID, alloc.VMName)
+				s.releaseVMAsync(sess.NodeID, alloc.VMName, sess.SessionNo)
 				if errors.Is(markErr, errSessionLost) {
 					writeErr(w, CodeSessionState, "会话已结束，虚拟机已释放")
 				} else {
@@ -484,9 +484,15 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		// 计费粒度是“已过整分钟数”，delta 为本轮新增分钟的费用。
 		target := (used + 59) / 60
 		if target > int64(cur.BilledMinutes) {
+			first := int64(cur.BilledMinutes) + 1
 			due := (target - int64(cur.BilledMinutes)) * cur.PricePerMinuteCents
+			// 心跳间隔较长时一次补扣多分钟：流水写明分钟区间，避免对账时误以为只扣了 1 分钟。
+			remark := fmt.Sprintf("会话 %s 第 %d 分钟扣费", cur.SessionNo, target)
+			if target > first {
+				remark = fmt.Sprintf("会话 %s 第 %d-%d 分钟扣费", cur.SessionNo, first, target)
+			}
 			paid, _, err := chargeWallet(tx, cur.UserID, due, store.TxConsume,
-				fmt.Sprintf("会话 %s 第 %d 分钟扣费", cur.SessionNo, target), cur.ID, cur.SessionNo)
+				remark, cur.ID, cur.SessionNo)
 			if err != nil {
 				return err
 			}
@@ -829,7 +835,7 @@ func (s *Server) settleAndClose(sessionID int64, reason string, cutoff *time.Tim
 	}
 	// 结算完成后异步释放节点虚拟机；失败只记日志，不影响关闭结果。
 	if settled {
-		s.releaseVMAsync(out.NodeID, out.VMName)
+		s.releaseVMAsync(out.NodeID, out.VMName, out.SessionNo)
 	}
 	return &out, settled, nil
 }

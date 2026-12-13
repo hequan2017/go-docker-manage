@@ -27,9 +27,11 @@ type Config struct {
 // Auth 鉴权配置。
 type Auth struct {
 	// Secret 令牌 HMAC-SHA256 密钥，agent/player 不持有该密钥，只持有签发后的令牌。
-	Secret string
+	// 标记 optional 以支持只通过 CG_STREAM_SECRET 环境变量注入；必填校验在 Config.Check。
+	Secret string `json:",optional"`
 	// ControlKey 调用 /api/token、/api/ice 时的控制面密钥（请求头 X-Control-Key）。
-	ControlKey string
+	// 标记 optional 以支持只通过 CG_CONTROL_KEY 环境变量注入；必填校验在 Config.Check。
+	ControlKey string `json:",optional"`
 	// TokenTTLSeconds 未显式指定 ttlSeconds 时的默认令牌有效期，单位秒。
 	TokenTTLSeconds int64 `json:",default=600"`
 }
@@ -44,8 +46,11 @@ type IceServer struct {
 	Credential string `json:"credential,optional"`
 }
 
-// Validate 校验必填项并补齐默认值；由 main 在启动时调用。
-func (c *Config) Validate() error {
+// Normalize 补齐默认值并清洗配置，不校验密钥是否为空。
+// 刻意不命名为 Validate：go-zero 的 conf.MustLoad 会自动调用 Validate 接口，
+// 那样只通过 CG_STREAM_SECRET/CG_CONTROL_KEY 注入密钥的部署会在覆盖前就被判为缺字段。
+// 调用顺序：conf.MustLoad → Normalize → 环境变量覆盖 → Check。
+func (c *Config) Normalize() {
 	c.Name = strings.TrimSpace(c.Name)
 	if c.Name == "" {
 		c.Name = "signaling"
@@ -56,13 +61,7 @@ func (c *Config) Validate() error {
 	}
 
 	c.Auth.Secret = strings.TrimSpace(c.Auth.Secret)
-	if c.Auth.Secret == "" {
-		return errors.New("Auth.Secret 不能为空")
-	}
 	c.Auth.ControlKey = strings.TrimSpace(c.Auth.ControlKey)
-	if c.Auth.ControlKey == "" {
-		return errors.New("Auth.ControlKey 不能为空，/api/token 需要它做鉴权")
-	}
 	if c.Auth.TokenTTLSeconds <= 0 {
 		c.Auth.TokenTTLSeconds = 600
 	}
@@ -83,6 +82,15 @@ func (c *Config) Validate() error {
 		servers = append(servers, s)
 	}
 	c.IceServers = servers
+}
 
+// Check 校验启动必需的密钥；必须在 Normalize 与环境变量覆盖之后调用。
+func (c *Config) Check() error {
+	if c.Auth.Secret == "" {
+		return errors.New("Auth.Secret 不能为空")
+	}
+	if c.Auth.ControlKey == "" {
+		return errors.New("Auth.ControlKey 不能为空，/api/token 需要它做鉴权")
+	}
 	return nil
 }

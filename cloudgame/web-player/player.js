@@ -76,7 +76,13 @@
     stageFocused: false,
     pendingMove: null,
     moveScheduled: false,
-    pressedButtons: {}
+    pressedButtons: {},
+    pressedKeys: {},
+    // offer 序号：agent 重启/ICE 重启可能连续发 offer，旧的处理流程必须主动让位，避免交叉协商。
+    offerSeq: 0,
+    // 是否已经收到过 ready；用于识别“握手就失败”的令牌/地址问题。
+    readyReceived: false,
+    connectFailures: 0
   };
 
   var frameToken = 0;
@@ -92,8 +98,32 @@
       failFatal('缺少 ws 参数', '请使用 ?ws=<wsUrl>&token=<token>&session=<sessionId> 打开播放器。');
       return;
     }
+    if (!state.cfg.token) {
+      failFatal('缺少 token 参数', '播放地址需要 ?token=<播放端令牌>，请从控制面重新获取。');
+      return;
+    }
+    var scheme = '';
+    try {
+      scheme = new URL(state.cfg.ws).protocol;
+    } catch (err) {
+      scheme = '';
+    }
+    if (scheme !== 'ws:' && scheme !== 'wss:') {
+      failFatal('ws 参数不合法', '信令地址必须是 ws:// 或 wss://，当前为：' + state.cfg.ws);
+      return;
+    }
     if (!state.cfg.sessionId) {
       failFatal('缺少会话 ID', 'URL 没有 session 参数，且无法从 token 的 payload 中解析出 sid。');
+      return;
+    }
+    // session 参数必须与令牌 payload 的 sid 一致（控制面签发的是 sessionNo），
+    // 否则 signaling 只会回 4004/session_mismatch，这里提前给出可读提示。
+    if (state.cfg.tokenSession && state.cfg.sessionId !== state.cfg.tokenSession) {
+      failFatal(
+        '会话参数不一致',
+        'URL 的 session=' + state.cfg.sessionId + ' 与播放令牌中的 sid=' + state.cfg.tokenSession +
+          ' 不一致，请使用控制面返回的 sessionNo（如 CG202612130001）。'
+      );
       return;
     }
     updateSoundButton();
@@ -107,11 +137,13 @@
     var query = new URLSearchParams(window.location.search);
     var token = query.get('token') || '';
     var sessionId = query.get('session') || '';
+    var tokenSession = sessionIdFromToken(token);
     if (!sessionId) sessionId = sessionIdFromToken(token);
     return {
       ws: query.get('ws') || '',
       token: token,
       sessionId: sessionId,
+      tokenSession: tokenSession,
       dc: (query.get('dc') || 'auto').toLowerCase(),
       input: (query.get('input') || 'auto').toLowerCase()
     };
@@ -272,6 +304,7 @@
     ws.onopen = function () {
       state.wsOpen = true;
       state.reconnect.attempt = 0;
+      state.readyReceived = false;
       sendJson({ type: 'hello', sessionId: state.cfg.sessionId, role: 'player', client: 'web-player/' + VERSION });
       startPing();
       if (!state.mediaFlowing) {
@@ -311,7 +344,18 @@
         return;
       }
       var reason = event.reason ? '（' + event.reason + '）' : '';
-      scheduleReconnect('信令连接已断开' + reason);
+      // 握手阶段（还没收到 ready）反复异常断开，通常是 HTTP 401（令牌过期）或地址不可达；
+      // 浏览器拿不到握手状态码，只能根据连续失败给出提示，仍保留重试能力。
+      if (!state.readyReceived) {
+        state.connectFailures += 1;
+      } else {
+        state.connectFailures = 0;
+      }
+      var hint = '';
+      if (!state.readyReceived && state.connectFailures >= 3) {
+        hint = '播放令牌可能已过期或地址不可达，请返回控制面重新进入会话';
+      }
+      scheduleReconnect('信令连接已断开' + reason, hint);
     };
 
     ws.onerror = function () {
@@ -320,6 +364,7 @@
   }
 
   function closeSignaling() {
+    stopPing();
     var ws = state.ws;
     state.ws = null;
     state.wsOpen = false;
@@ -335,13 +380,14 @@
     }
   }
 
-  function scheduleReconnect(reason) {
+  function scheduleReconnect(reason, hint) {
     if (state.fatal) return;
     clearTimeout(state.reconnect.timer);
     var attempt = state.reconnect.attempt + 1;
     state.reconnect.attempt = attempt;
     var delay = Math.min(RECONNECT_MAX_MS, Math.round(1000 * Math.pow(1.7, attempt - 1)));
     var detail = (reason ? reason + ' · ' : '') + '第 ' + attempt + ' 次重试，' + (delay / 1000).toFixed(1) + ' 秒后';
+    if (hint) detail += ' · ' + hint;
     setWaiting('连接已断开，正在重连…', detail);
     state.reconnect.timer = setTimeout(function () {
       if (state.fatal) return;
@@ -352,6 +398,8 @@
   function manualReconnect() {
     state.fatal = false;
     state.reconnect.attempt = 0;
+    state.connectFailures = 0;
+    state.readyReceived = false;
     clearTimeout(state.reconnect.timer);
     closeSignaling();
     closePeer();
@@ -421,6 +469,8 @@
   }
 
   function onReady(msg) {
+    state.readyReceived = true;
+    state.connectFailures = 0;
     if (Array.isArray(msg.iceServers)) state.iceServers = msg.iceServers;
     state.agentOnline = typeof msg.peerCount === 'number' ? msg.peerCount > 1 : state.agentOnline;
     if (!state.agentOnline) {
@@ -481,7 +531,8 @@
   function onServerError(msg) {
     var code = msg.code || 'error';
     var message = msg.message || msg.msg || '未知错误';
-    if (code === 'token_invalid' || code === 'token_expired' || code === 'session_mismatch' || code === 'role_mismatch') {
+    if (code === 'token_invalid' || code === 'token_expired' || code === 'session_mismatch' ||
+        code === 'role_mismatch' || code === 'hello_invalid') {
       failFatal('信令鉴权失败', message);
       return;
     }
@@ -642,6 +693,8 @@
       toast('收到空的 offer，已忽略', 'error');
       return;
     }
+    state.offerSeq += 1;
+    var seq = state.offerSeq;
     // agent 重启后会新建 PeerConnection，DTLS 指纹变化必须本地重建，否则协商必然失败。
     var fingerprint = extractFingerprint(sdp);
     if (state.pc && state.remoteFingerprint && fingerprint && fingerprint !== state.remoteFingerprint) {
@@ -653,12 +706,19 @@
     (async function () {
       try {
         await waitForStable(pc, 3000);
+        // 期间又来了新 offer，或者对端指纹变化导致 PC 被重建：这次协商直接放弃。
+        if (seq !== state.offerSeq || state.pc !== pc) return;
         await pc.setRemoteDescription({ type: 'offer', sdp: sdp });
+        if (seq !== state.offerSeq || state.pc !== pc) return;
         flushPendingIce(pc);
-        var answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        sendJson({ type: 'answer', sdp: pc.localDescription.sdp });
+        // negotiated 模式必须在 createAnswer 之前建好 DataChannel，
+        // 否则 answer 不会包含 application m-line，SCTP 无法建立。
         if (state.cfg.dc === 'negotiated') ensureNegotiatedChannels(pc);
+        var answer = await pc.createAnswer();
+        if (seq !== state.offerSeq || state.pc !== pc) return;
+        await pc.setLocalDescription(answer);
+        if (seq !== state.offerSeq || state.pc !== pc) return;
+        sendJson({ type: 'answer', sdp: pc.localDescription.sdp });
         requestKeyframe(true);
       } catch (err) {
         console.error('[player] 处理 offer 失败', err);
@@ -902,6 +962,14 @@
     if (isUiTarget(event.target)) return;
     if (event.key === 'F1' || event.key === 'F11') return;
     if (event.metaKey) return;
+    if (event.key === 'Escape') {
+      // 按下时若处于指针锁定（未转发），抬起也不能转发，避免 agent 收到孤立 keyup。
+      if (!state.pressedKeys[27]) return;
+      forwardKey(event, INPUT_FLAG.up);
+      return;
+    }
+    var code = vkOf(event);
+    if (!code || !state.pressedKeys[code]) return;
     if (forwardKey(event, INPUT_FLAG.up)) event.preventDefault();
   }
 
@@ -909,6 +977,8 @@
     if (flag === INPUT_FLAG.down) unlockAudio();
     var code = vkOf(event);
     if (!code || code === 229) return false;
+    if (flag === INPUT_FLAG.down) state.pressedKeys[code] = true;
+    else delete state.pressedKeys[code];
     return sendInput(buildInputEvent(INPUT_TYPE.key, flag, code, 0, 0, 0), 'reliable');
   }
 
@@ -960,13 +1030,6 @@
     event.preventDefault();
   }
 
-  function onMouseUp(event) {
-    // 没在画面里按下过就不补发，避免向 agent 发送孤立的抬起事件。
-    if (!state.pressedButtons[event.button]) return;
-    delete state.pressedButtons[event.button];
-    sendMouseButton(event.button, INPUT_FLAG.up);
-  }
-
   function onWindowMouseUp(event) {
     if (!state.pressedButtons[event.button]) return;
     delete state.pressedButtons[event.button];
@@ -974,8 +1037,17 @@
   }
 
   function onWindowBlur() {
+    releaseKeys();
     releaseMouseButtons();
     if (state.stageFocused) onStageBlur();
+  }
+
+  // 窗口失焦/切到工具栏时补发按键抬起，避免远端认为按键一直按着（例如按住 W 切窗）。
+  function releaseKeys() {
+    Object.keys(state.pressedKeys).forEach(function (key) {
+      delete state.pressedKeys[key];
+      sendInput(buildInputEvent(INPUT_TYPE.key, INPUT_FLAG.up, Number(key), 0, 0, 0), 'reliable');
+    });
   }
 
   function releaseMouseButtons() {
@@ -1078,6 +1150,7 @@
   function onStageBlur() {
     if (!state.stageFocused) return;
     state.stageFocused = false;
+    releaseKeys();
     releaseMouseButtons();
     sendInput(buildInputEvent(INPUT_TYPE.focus, INPUT_FLAG.up, 0, 0, 0, 0), 'reliable');
   }

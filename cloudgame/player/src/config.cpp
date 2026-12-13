@@ -59,6 +59,18 @@ bool Config::Parse(int argc, char** argv, Config* out, std::string* error) {
       out->session = value;
     } else if (name == "token") {
       out->token = value;
+    } else if (name == "control") {
+      out->control = value;
+    } else if (name == "control-token") {
+      out->control_token = value;
+    } else if (name == "session-id") {
+      char* end = nullptr;
+      const long long parsed = std::strtoll(value.c_str(), &end, 10);
+      if (end == nullptr || *end != '\0' || parsed <= 0) {
+        if (error) *error = "--session-id 必须是正整数（控制面会话 id）：" + value;
+        return false;
+      }
+      out->control_session_id = parsed;
     } else if (name == "width" || name == "height") {
       char* end = nullptr;
       const long parsed = std::strtol(value.c_str(), &end, 10);
@@ -91,6 +103,29 @@ bool Config::Parse(int argc, char** argv, Config* out, std::string* error) {
     if (error) *error = "缺少 --session（必须与令牌 payload 里的 sid 一致）";
     return false;
   }
+
+  // 控制面心跳三项要么都给、要么都不给：半套配置会让运行期才发现心跳发不出去。
+  const bool has_control = !out->control.empty();
+  const bool has_control_token = !out->control_token.empty();
+  const bool has_session_id = out->control_session_id > 0;
+  const int control_fields = (has_control ? 1 : 0) + (has_control_token ? 1 : 0) +
+                             (has_session_id ? 1 : 0);
+  if (control_fields != 0 && control_fields != 3) {
+    std::string missing;
+    if (!has_control) missing += " --control";
+    if (!has_control_token) missing += " --control-token";
+    if (!has_session_id) missing += " --session-id";
+    if (error) {
+      *error =
+          "控制面心跳需要同时提供 --control、--control-token、--session-id；缺少：" + missing;
+    }
+    return false;
+  }
+  if (has_control && out->control.rfind("http://", 0) != 0 &&
+      out->control.rfind("https://", 0) != 0) {
+    if (error) *error = "--control 仅支持 http:// 或 https://：" + out->control;
+    return false;
+  }
   return true;
 }
 
@@ -111,6 +146,9 @@ std::string Config::Usage() {
       "  --width <px>        初始窗口客户区宽度，默认 1280\n"
       "  --height <px>       初始窗口客户区高度，默认 720\n"
       "  --no-audio          关闭音频（WebRTC 模式下不播放远端音轨）\n"
+      "  --control <url>     控制面地址（http/https），启用会话心跳；需同时给后两项\n"
+      "  --control-token <t> 控制面用户 JWT（心跳鉴权，不是 --token 的串流令牌）\n"
+      "  --session-id <id>   控制面会话数字 id（心跳路径 /api/sessions/{id}/heartbeat）\n"
       "\n"
       "热键：\n"
       "  F1 统计叠层   F9 鼠标捕获   F11 全屏   Ctrl+Shift+Q 退出\n"

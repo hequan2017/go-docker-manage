@@ -17,9 +17,9 @@ class Metrics {
   void OnQueueWait(int64_t wait_us);           // 帧在队列里等待的时长
   void OnFrameDropped();                       // 队列满丢帧
   void OnQueueDepth(size_t depth);
-  void OnVideoFrameSent(size_t bytes, bool keyframe);
-  void OnAudioPacket(size_t bytes);
-  void OnTransportStats(double fps, double encode_ms, int bitrate_kbps);  // 传输层每秒上报
+  // 传输层每秒上报：瞬时 fps/编码耗时/码率 + 累计计数（累计值用于 stats.totalFrames/keyframes）
+  void OnTransportStats(double fps, double encode_ms, int bitrate_kbps, int audio_kbps,
+                        uint64_t frames_sent, uint64_t bytes_sent, uint64_t keyframes);
   void OnRttMs(double rtt_ms);
   void OnPeerStatsJson(const std::string& raw);  // 记录 player 上报的 stats
   void SetTargetFps(int fps) { target_fps_ = fps; }
@@ -40,9 +40,6 @@ class Metrics {
   int target_fps_ = 60;
 
   int64_t window_start_ms_ = 0;
-  uint64_t frames_in_window_ = 0;
-  uint64_t bytes_in_window_ = 0;
-  uint64_t audio_bytes_in_window_ = 0;
   uint64_t dropped_in_window_ = 0;
   double capture_us_sum_ = 0;
   uint64_t capture_samples_ = 0;
@@ -52,6 +49,7 @@ class Metrics {
   double transport_fps_ = 0;
   double transport_encode_ms_ = 0;
   int transport_bitrate_kbps_ = 0;
+  int transport_audio_kbps_ = 0;
   double rtt_ms_ = 0;
   size_t queue_depth_ = 0;
 
@@ -59,7 +57,6 @@ class Metrics {
   uint64_t total_dropped_ = 0;
   uint64_t total_bytes_ = 0;
   uint64_t total_keyframes_ = 0;
-  uint64_t total_audio_packets_ = 0;
 
   double peer_fps_ = 0;
   double peer_bitrate_kbps_ = 0;

@@ -166,9 +166,13 @@ void RawInput::HandleMouseMove(int client_x, int client_y) {
 
   const int clamped_x = std::clamp(client_x, 0, width - 1);
   const int clamped_y = std::clamp(client_y, 0, height - 1);
+  // 客户区只有 1 像素宽/高时 width-1 == 0，直接做除数会除零崩溃（窗口被拖到极小时可复现）。
+  // 分母至少为 1：此时 0..65535 的归一化坐标退化为 0，远端指针固定在该角，不会崩溃。
+  const int span_x = std::max(width - 1, 1);
+  const int span_y = std::max(height - 1, 1);
   pending_relative_ = false;
-  pending_x_ = static_cast<int32_t>((static_cast<int64_t>(clamped_x) * 65535) / (width - 1));
-  pending_y_ = static_cast<int32_t>((static_cast<int64_t>(clamped_y) * 65535) / (height - 1));
+  pending_x_ = static_cast<int32_t>((static_cast<int64_t>(clamped_x) * 65535) / span_x);
+  pending_y_ = static_cast<int32_t>((static_cast<int64_t>(clamped_y) * 65535) / span_y);
   has_pending_move_ = true;
 }
 

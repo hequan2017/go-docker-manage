@@ -119,7 +119,10 @@ int NvencVideoEncoder::InitEncode(const webrtc::VideoCodec* codec_settings,
   const int height = static_cast<int>(codec_settings->height);
   const int fps = codec_settings->maxFramerate > 1.0 ? static_cast<int>(codec_settings->maxFramerate + 0.5) : 60;
   int bitrate_kbps = codec_settings->startBitrate > 0 ? codec_settings->startBitrate : 8000;
-  if (codec_settings->maxBitrate > 0) bitrate_kbps = std::min(bitrate_kbps, codec_settings->maxBitrate);
+  // maxBitrate 是 uint32_t，和 int 直接 std::min 会推导失败（MSVC C2782 / clang 模板冲突）
+  if (codec_settings->maxBitrate > 0) {
+    bitrate_kbps = std::min(bitrate_kbps, static_cast<int>(codec_settings->maxBitrate));
+  }
 
   std::string err;
   if (!EnsureEncoder(width, height, fps, bitrate_kbps, &err)) {

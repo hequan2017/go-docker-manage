@@ -351,24 +351,30 @@ func (s *Server) handleAdminDeleteGame(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	var active int64
-	if err := s.db.Model(&store.Session{}).
-		Where("game_id = ? AND status IN ?", id, []string{store.SessionCreating, store.SessionRunning, store.SessionArrears, store.SessionClosing}).
-		Count(&active).Error; err != nil {
+	// 会话检查与删除放在同一事务：SQLite 单写连接下，创建会话的事务要么先提交
+	//（这里能看到进行中会话并拒绝），要么后开始（读不到游戏返回 404），
+	// 避免“检查时没有会话、删完后恰好有人在玩”的窗口。
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var active int64
+		if err := tx.Model(&store.Session{}).
+			Where("game_id = ? AND status IN ?", id, []string{store.SessionCreating, store.SessionRunning, store.SessionArrears, store.SessionClosing}).
+			Count(&active).Error; err != nil {
+			return err
+		}
+		if active > 0 {
+			return errConflict("该游戏仍有进行中的会话，请先结束后再删除")
+		}
+		res := tx.Delete(&store.Game{}, id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errNotFound("游戏不存在")
+		}
+		return nil
+	})
+	if err != nil {
 		respondError(w, err)
-		return
-	}
-	if active > 0 {
-		writeErr(w, CodeConflict, "该游戏仍有进行中的会话，请先结束后再删除")
-		return
-	}
-	res := s.db.Delete(&store.Game{}, id)
-	if res.Error != nil {
-		respondError(w, res.Error)
-		return
-	}
-	if res.RowsAffected == 0 {
-		writeErr(w, CodeNotFound, "游戏不存在")
 		return
 	}
 	writeOK(w, map[string]any{"id": id, "deleted": true})
@@ -685,27 +691,39 @@ func (s *Server) handleAdminDeleteNode(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
-	var node store.Node
-	if err := s.db.First(&node, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeNotFound, "节点不存在")
-			return
+	// 节点、会话、部署任务三项检查与删除放在同一事务：避免检查通过后被并发创建
+	// 会话（悬空会话）或部署任务（永远无人领取的 pending 任务）。
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var node store.Node
+		if err := tx.First(&node, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound("节点不存在")
+			}
+			return err
 		}
-		respondError(w, err)
-		return
-	}
-	var active int64
-	if err := s.db.Model(&store.Session{}).
-		Where("node_id = ? AND status IN ?", id, []string{store.SessionCreating, store.SessionRunning, store.SessionArrears, store.SessionClosing}).
-		Count(&active).Error; err != nil {
-		respondError(w, err)
-		return
-	}
-	if active > 0 || node.ActiveSessions > 0 {
-		writeErr(w, CodeConflict, "节点仍有进行中的会话，无法删除")
-		return
-	}
-	if err := s.db.Delete(&store.Node{}, id).Error; err != nil {
+		var active int64
+		if err := tx.Model(&store.Session{}).
+			Where("node_id = ? AND status IN ?", id, []string{store.SessionCreating, store.SessionRunning, store.SessionArrears, store.SessionClosing}).
+			Count(&active).Error; err != nil {
+			return err
+		}
+		if active > 0 || node.ActiveSessions > 0 {
+			return errConflict("节点仍有进行中的会话，无法删除")
+		}
+		// 未完成的部署任务只能由该节点的 node-agent 领取；节点删掉后任务会永远停在
+		// pending/running，因此直接拒绝删除，避免留下无法回收的幽灵任务。
+		var unfinished int64
+		if err := tx.Model(&store.DeployTask{}).
+			Where("node_id = ? AND status IN ?", id, []string{store.DeployPending, store.DeployRunning}).
+			Count(&unfinished).Error; err != nil {
+			return err
+		}
+		if unfinished > 0 {
+			return errConflict("节点仍有 %d 个未完成的部署任务，无法删除", unfinished)
+		}
+		return tx.Delete(&store.Node{}, id).Error
+	})
+	if err != nil {
 		respondError(w, err)
 		return
 	}

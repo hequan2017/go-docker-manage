@@ -96,6 +96,10 @@ func TestNormalizeValidation(t *testing.T) {
 		{"partial guest cred", func(c *Config) { c.GuestUser = "admin" }, "GuestPassword"},
 		{"bad maxvms", func(c *Config) { c.MaxVMs = 999 }, "MaxVMs"},
 		{"bad boot timeout", func(c *Config) { c.BootTimeoutSeconds = 5 }, "BootTimeoutSeconds"},
+		{"bad listen addr", func(c *Config) { c.ListenOn = "not-a-host-port" }, "ListenOn"},
+		{"bad listen port", func(c *Config) { c.ListenOn = "127.0.0.1:0" }, "ListenOn"},
+		{"listen port out of range", func(c *Config) { c.ListenOn = "127.0.0.1:70000" }, "ListenOn"},
+		{"public listen without token", func(c *Config) { c.ListenOn = "0.0.0.0:18093" }, "APIToken"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

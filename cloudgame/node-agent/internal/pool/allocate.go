@@ -83,6 +83,10 @@ func (p *Pool) Allocate(ctx context.Context, sessionID, imageID, gameID string) 
 		p.mu.Unlock()
 		return nil, errors.New("虚拟机池尚未启动")
 	}
+	if p.closing {
+		p.mu.Unlock()
+		return nil, errors.New("虚拟机池正在关闭，拒绝分配")
+	}
 	// 同一 sessionId 的重试必须幂等，避免控制面超时重试分配出两台实例。
 	for _, existing := range p.vms {
 		if existing.SessionID != sessionID {
@@ -201,24 +205,69 @@ func (p *Pool) pickReadyLocked(imageID, gameID string) *VM {
 //
 // reset=true（默认）：优先软重置回池；达到局数/时长阈值、未配置 guest 凭据或软重置失败时转后台硬重置。
 // reset=false：跳过重置，直接丢弃 L2 并销毁重建（用于异常会话/换游戏）。
+//
+// 幂等与异常路径（控制面重试/延迟请求都依赖这些语义）：
+//   - 已回到 ready 的实例重复释放返回 action=noop，不会再次重置（实例可能已被下一个会话复用）；
+//   - creating 中的实例释放只解除会话绑定，创建完成后回到 ready，避免池被已放弃的会话永久占用；
+//   - resetting 中的实例重复释放返回 action=reset_in_progress，不触发第二次重置。
 func (p *Pool) Release(ctx context.Context, name string, reset bool) (*ReleaseResult, error) {
+	return p.release(ctx, name, reset, "")
+}
+
+// ReleaseSession 带期望会话标识的释放：sessionID 非空时校验虚拟机归属，
+// 避免控制面延迟到达的释放请求误伤已经复用同一实例的新会话。
+func (p *Pool) ReleaseSession(ctx context.Context, name string, reset bool, sessionID string) (*ReleaseResult, error) {
+	return p.release(ctx, name, reset, sessionID)
+}
+
+func (p *Pool) release(ctx context.Context, name string, reset bool, expectSessionID string) (*ReleaseResult, error) {
 	start := p.now()
+	name = trimSpace(name)
+	expectSessionID = trimSpace(expectSessionID)
 	p.mu.Lock()
 	vm, ok := p.vms[name]
 	if !ok {
 		p.mu.Unlock()
 		return nil, fmt.Errorf("%w：%s", ErrVMNotFound, name)
 	}
-	switch vm.State {
-	case StateCreating, StateResetting:
+	if expectSessionID != "" && vm.SessionID != "" && vm.SessionID != expectSessionID {
 		p.mu.Unlock()
-		return nil, fmt.Errorf("%w：%s（当前状态 %s）", ErrVMBusy, name, vm.State)
+		return nil, fmt.Errorf("%w：%s 当前属于会话 %s，请求的是 %s", ErrSessionMismatch, name, vm.SessionID, expectSessionID)
+	}
+	switch vm.State {
 	case StateFailed:
 		p.mu.Unlock()
 		return nil, fmt.Errorf("%w：%s 已处于 failed，请调用 DELETE 销毁重建", ErrVMBusy, name)
+	case StateCreating:
+		if vm.SessionID == "" {
+			// 预热创建中的实例没有会话绑定，释放视为空操作。
+			result := *vm
+			p.mu.Unlock()
+			return &ReleaseResult{VM: result, Action: "noop", Elapsed: p.now().Sub(start)}, nil
+		}
+		// 冷启动排队期间控制面可能已放弃会话：解除绑定，创建完成后回到 ready。
+		vm.SessionID = ""
+		vm.LastError = ""
+		p.persistLocked()
+		p.writeSessionStateLocked(vm)
+		result := *vm
+		p.mu.Unlock()
+		logx.Infof("释放创建中的虚拟机 %s：已解除会话绑定，创建完成后回到池中", name)
+		return &ReleaseResult{VM: result, Action: "cancel_create", Accepted: true, Elapsed: p.now().Sub(start)}, nil
+	case StateResetting:
+		// 重置已在进行（重复释放/并发释放）：直接返回，不触发第二次重置。
+		result := *vm
+		p.mu.Unlock()
+		return &ReleaseResult{VM: result, Action: "reset_in_progress", Accepted: true, Elapsed: p.now().Sub(start)}, nil
+	}
+	draining := p.isDrainingLocked(vm.ImageID, vm.GameID)
+	if vm.State == StateReady && !draining {
+		// 重复释放：实例已经回到池中（也可能刚被下一个会话复用），不能再重置或销毁。
+		result := *vm
+		p.mu.Unlock()
+		return &ReleaseResult{VM: result, Action: "noop", Elapsed: p.now().Sub(start)}, nil
 	}
 	sessionID := vm.SessionID
-	draining := p.isDrainingLocked(vm.ImageID, vm.GameID)
 	if !reset || draining {
 		p.markDiscardedLocked(vm, "会话释放：跳过重置，直接丢弃会话盘并重建")
 		if draining {
@@ -231,7 +280,9 @@ func (p *Pool) Release(ctx context.Context, name string, reset bool) (*ReleaseRe
 		return &ReleaseResult{VM: result, Action: "destroy", Accepted: true, Elapsed: p.now().Sub(start)}, nil
 	}
 	if p.shouldHardResetLocked(vm) {
+		now := p.now()
 		vm.State = StateResetting
+		vm.ResetAt = &now
 		vm.LastError = ""
 		p.persistLocked()
 		result := *vm
@@ -239,12 +290,14 @@ func (p *Pool) Release(ctx context.Context, name string, reset bool) (*ReleaseRe
 		p.hardResetAsync(name)
 		return &ReleaseResult{VM: result, Action: "hard_reset", Accepted: true, Elapsed: p.now().Sub(start)}, nil
 	}
+	now := p.now()
 	vm.State = StateResetting
+	vm.ResetAt = &now
 	vm.LastError = ""
 	p.persistLocked()
 	p.mu.Unlock()
 
-	if err := p.softReset(name, sessionID); err != nil {
+	if err := p.softReset(ctx, name, sessionID); err != nil {
 		p.mu.Lock()
 		if cur, exists := p.vms[name]; exists && cur.State == StateResetting {
 			cur.LastError = truncateError(err)
@@ -271,6 +324,7 @@ func (p *Pool) Release(ctx context.Context, name string, reset bool) (*ReleaseRe
 // Reset 重置一台虚拟机（管理端/排障用）：hard=true 必须硬重置；否则优先软重置。
 func (p *Pool) Reset(ctx context.Context, name string, hard bool) (*ReleaseResult, error) {
 	start := p.now()
+	name = trimSpace(name)
 	p.mu.Lock()
 	vm, ok := p.vms[name]
 	if !ok {
@@ -287,7 +341,9 @@ func (p *Pool) Reset(ctx context.Context, name string, hard bool) (*ReleaseResul
 	}
 	sessionID := vm.SessionID
 	hard = hard || p.shouldHardResetLocked(vm)
+	now := p.now()
 	vm.State = StateResetting
+	vm.ResetAt = &now
 	vm.LastError = ""
 	p.persistLocked()
 	result := *vm
@@ -297,7 +353,7 @@ func (p *Pool) Reset(ctx context.Context, name string, hard bool) (*ReleaseResul
 		p.hardResetAsync(name)
 		return &ReleaseResult{VM: result, Action: "hard_reset", Accepted: true, Elapsed: p.now().Sub(start)}, nil
 	}
-	if err := p.softReset(name, sessionID); err != nil {
+	if err := p.softReset(ctx, name, sessionID); err != nil {
 		p.mu.Lock()
 		if cur, exists := p.vms[name]; exists && cur.State == StateResetting {
 			cur.LastError = truncateError(err)
@@ -330,12 +386,16 @@ func (p *Pool) shouldHardResetLocked(vm *VM) bool {
 	return false
 }
 
-func (p *Pool) softReset(name, sessionID string) error {
+func (p *Pool) softReset(ctx context.Context, name, sessionID string) error {
 	if trimSpace(sessionID) == "" {
 		// 管理端对 ready 实例执行重置时没有会话 ID，guest 脚本仍需要一个日志标识。
 		sessionID = "manual-" + name
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), p.opts.SoftResetTimeout)
+	if ctx == nil {
+		ctx = p.ctx
+	}
+	// 同时受调用方超时、软重置超时与池关闭信号约束。
+	ctx, cancel := context.WithTimeout(ctx, p.opts.SoftResetTimeout)
 	defer cancel()
 	start := p.now()
 	err := p.backend.SoftReset(ctx, hyperv.SoftResetRequest{
@@ -366,6 +426,7 @@ func (p *Pool) finishSoftReset(name string, countReset bool) *VM {
 	vm.SessionID = ""
 	vm.AllocatedAt = nil
 	vm.ReadyAt = &now
+	vm.ResetAt = nil
 	vm.LastError = ""
 	if countReset {
 		vm.Resets++
@@ -403,7 +464,7 @@ func (p *Pool) Delete(ctx context.Context, name string, deleteDisk bool) (*Delet
 	p.persistLocked()
 	p.mu.Unlock()
 
-	destroyCtx, cancel := context.WithTimeout(context.Background(), p.opts.OpTimeout)
+	destroyCtx, cancel := p.opContext(p.opts.OpTimeout)
 	err := p.backend.Destroy(destroyCtx, name, diskPath, deleteDisk)
 	cancel()
 
@@ -443,9 +504,9 @@ func (p *Pool) Replenish(ctx context.Context, count int) (*ReplenishResult, erro
 		return &ReplenishResult{Requested: 0, Started: started}, nil
 	}
 	p.mu.Lock()
-	if !p.started {
+	if !p.started || p.closing {
 		p.mu.Unlock()
-		return nil, errors.New("虚拟机池尚未启动")
+		return nil, errors.New("虚拟机池尚未启动或正在关闭")
 	}
 	capacity := p.opts.MaxVMs - len(p.vms)
 	budget := p.opts.MaxConcurrentCreates - p.activeCreates

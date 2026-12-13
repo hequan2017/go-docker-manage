@@ -236,7 +236,7 @@ func (s *Server) markSessionRunning(st *store.Session, vmName string) error {
 	}
 	if !ok {
 		// 会话在分配期间被停止，立即释放刚分配到的虚拟机，避免池被长期占用。
-		s.releaseVMAsync(st.NodeID, vmName)
+		s.releaseVMAsync(st.NodeID, vmName, st.SessionNo)
 		return errSessionLost
 	}
 	now := time.Now()
@@ -406,7 +406,7 @@ func (s *Server) failCreatingSession(sessionID int64, reason string) {
 		return
 	}
 	logx.Errorf("会话 %s 创建失败：%s", out.SessionNo, reason)
-	s.releaseVMAsync(out.NodeID, out.VMName)
+	s.releaseVMAsync(out.NodeID, out.VMName, out.SessionNo)
 }
 
 // startVMPoll 启动后台协程轮询 202 排队的虚拟机状态。
@@ -515,7 +515,7 @@ func (s *Server) fetchVMState(ctx context.Context, agentURL, vmName string) (str
 }
 
 // releaseVMAsync 异步请求节点释放虚拟机（软重置回池）；失败只记日志，不影响结算。
-func (s *Server) releaseVMAsync(nodeID int64, vmName string) {
+func (s *Server) releaseVMAsync(nodeID int64, vmName, sessionNo string) {
 	vmName = strings.TrimSpace(vmName)
 	if vmName == "" {
 		return
@@ -534,7 +534,7 @@ func (s *Server) releaseVMAsync(nodeID int64, vmName string) {
 		ctx, cancel := context.WithTimeout(context.Background(), s.nodeAgentTimeout())
 		defer cancel()
 		path := "/api/vms/" + url.PathEscape(vmName) + "/release"
-		res, err := s.callNodeAgent(ctx, http.MethodPost, agentURL, path, map[string]bool{"reset": true})
+		res, err := s.callNodeAgent(ctx, http.MethodPost, agentURL, path, map[string]any{"reset": true, "sessionId": sessionNo})
 		if err != nil {
 			logx.Errorf("释放虚拟机 %s 失败：%v", vmName, err)
 			return

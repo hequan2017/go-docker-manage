@@ -203,6 +203,8 @@ struct Session: Decodable, Identifiable {
     let prepaidCents: Int64?
     let billedCents: Int64?
     let usedSeconds: Int64?
+    /// 预授权窗口剩余秒数；列表/详情接口都会返回，ticket 接口不返回时用它兜底。
+    let remainingSeconds: Int64?
     let startedAt: String?
     let endedAt: String?
     let lastHeartbeatAt: String?
@@ -212,6 +214,11 @@ struct Session: Decodable, Identifiable {
 
     var isRunning: Bool {
         ["creating", "running", "closing", "arrears"].contains(statusText)
+    }
+
+    /// 只有 running/arrears 允许重新签发播放令牌（control 的 Session.Active）。
+    var canResume: Bool {
+        ["running", "arrears"].contains(statusText)
     }
 
     var statusLabel: String {

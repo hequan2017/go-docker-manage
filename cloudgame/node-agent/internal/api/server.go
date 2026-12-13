@@ -15,6 +15,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -58,8 +59,15 @@ type Server struct {
 	// launchTimeout 单次 launch 的超时，来自 LaunchTimeoutSeconds。
 	launchTimeout time.Duration
 	// launchMu/launchGates 按虚拟机串行化 launch，避免并发重复拉起进程。
+	// gate 采用引用计数，最后一个使用者释放后从 map 删除，避免虚拟机删除后 map 无限增长。
 	launchMu    sync.Mutex
-	launchGates map[string]*sync.Mutex
+	launchGates map[string]*launchGate
+}
+
+// launchGate 单台虚拟机的 launch 互斥锁 + 引用计数。
+type launchGate struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // New 构造 HTTP 服务。
@@ -77,7 +85,7 @@ func New(cfg config.Config, p *pool.Pool, opTimeout time.Duration, opts ...Optio
 		startedAt:     time.Now(),
 		opTimeout:     opTimeout,
 		launchTimeout: launchTimeout,
-		launchGates:   make(map[string]*sync.Mutex),
+		launchGates:   make(map[string]*launchGate),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -288,9 +296,27 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	// 同一台 VM 的 launch 串行执行，避免并发请求各拉起一个进程；
 	// 是否重复由 guest 内的进程命令行检测兜底（进程可能在上次请求超时后才起来）。
-	gate := s.launchGate(name)
-	gate.Lock()
-	defer gate.Unlock()
+	gate := s.acquireLaunchGate(name)
+	gate.mu.Lock()
+	defer func() {
+		gate.mu.Unlock()
+		s.releaseLaunchGate(name, gate)
+	}()
+
+	// 等待锁期间虚拟机可能已被释放/重置：以加锁后的快照为准，避免向已回收实例拉起进程。
+	vm, ok = s.pool.Get(name)
+	if !ok {
+		respondError(w, errNotFound("虚拟机不存在：%s", name))
+		return
+	}
+	if vm.State != pool.StateAllocated {
+		respondError(w, errConflict(CodeConflict, "虚拟机 %s 当前状态为 %s，未分配给会话，不能启动 cg-agent", name, vm.State))
+		return
+	}
+	if vm.SessionID != "" && vm.SessionID != req.SessionNo {
+		// 控制面分配的 sessionId 与 launch 的 sessionNo 一致；不一致通常意味着请求串了会话，只记日志便于排查。
+		logx.Errorf("launch 会话不一致：虚拟机 %s 绑定会话 %s，请求 sessionNo=%s", name, vm.SessionID, req.SessionNo)
+	}
 
 	ctx, cancel := s.detachedContext(r, s.launchTimeout)
 	defer cancel()
@@ -357,6 +383,9 @@ func normalizeLaunchRequest(req *launchRequest) error {
 	if len(req.Token) > 8192 || hasUnsafeLaunchArg(req.Token) {
 		return errBadRequest("token 非法：长度不能超过 8192，且不能包含空白、引号或控制字符")
 	}
+	if len(req.GameID) > 64 || strings.ContainsAny(req.GameID, "\r\n\x00") {
+		return errBadRequest("gameId 非法：长度不能超过 64，且不能包含换行或空字符")
+	}
 
 	if req.Width == 0 {
 		req.Width = 1920
@@ -396,23 +425,39 @@ func hasUnsafeLaunchArg(value string) bool {
 	return false
 }
 
-// launchGate 返回虚拟机对应的互斥锁，保证同一台 VM 的 launch 串行。
-func (s *Server) launchGate(name string) *sync.Mutex {
+// acquireLaunchGate 返回虚拟机对应的互斥锁并增加引用计数。
+func (s *Server) acquireLaunchGate(name string) *launchGate {
 	s.launchMu.Lock()
 	defer s.launchMu.Unlock()
 	if s.launchGates == nil {
-		s.launchGates = make(map[string]*sync.Mutex)
+		s.launchGates = make(map[string]*launchGate)
 	}
 	gate, ok := s.launchGates[name]
 	if !ok {
-		gate = &sync.Mutex{}
+		gate = &launchGate{}
 		s.launchGates[name] = gate
 	}
+	gate.refs++
 	return gate
 }
 
+// releaseLaunchGate 减少引用计数；最后一个使用者离开后删除条目。
+func (s *Server) releaseLaunchGate(name string, gate *launchGate) {
+	s.launchMu.Lock()
+	defer s.launchMu.Unlock()
+	gate.refs--
+	if gate.refs <= 0 {
+		if cur, ok := s.launchGates[name]; ok && cur == gate {
+			delete(s.launchGates, name)
+		}
+	}
+}
+
 type releaseRequest struct {
+	// Reset 缺省 true：软重置回池；false 表示丢弃重建。
 	Reset *bool `json:"reset"`
+	// SessionID 可选：期望释放的会话标识；非空时节点校验归属，避免延迟/重复请求误伤已复用该实例的新会话。
+	SessionID string `json:"sessionId"`
 }
 
 func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
@@ -433,7 +478,12 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.detachedContext(r, s.opTimeout)
 	defer cancel()
-	result, err := s.pool.Release(ctx, name, reset)
+	var result *pool.ReleaseResult
+	if expected := strings.TrimSpace(req.SessionID); expected != "" {
+		result, err = s.pool.ReleaseSession(ctx, name, reset, expected)
+	} else {
+		result, err = s.pool.Release(ctx, name, reset)
+	}
 	if err != nil {
 		respondError(w, mapPoolError(err))
 		return
@@ -591,6 +641,8 @@ func mapPoolError(err error) error {
 		return errConflict(CodePoolNotConfigured, "%s", err.Error())
 	case errors.Is(err, pool.ErrVMBusy):
 		return errConflict(CodeVMBusy, "%s", err.Error())
+	case errors.Is(err, pool.ErrSessionMismatch):
+		return errConflict(CodeConflict, "%s", err.Error())
 	case errors.Is(err, pool.ErrInvalidArgument):
 		return errBadRequest("%s", err.Error())
 	default:
@@ -608,7 +660,10 @@ func (s *Server) requireToken(next http.Handler) http.Handler {
 		if token == "" {
 			token = strings.TrimSpace(r.Header.Get("X-Node-Token"))
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.APIToken)) != 1 {
+		// 先做 SHA-256 摘要再常量时间比较，避免按长度提前返回泄露令牌长度。
+		got := sha256.Sum256([]byte(token))
+		want := sha256.Sum256([]byte(s.cfg.APIToken))
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 			writeErr(w, CodeUnauthorized, "缺少或错误的共享令牌")
 			return
 		}

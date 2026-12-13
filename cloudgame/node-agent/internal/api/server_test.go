@@ -110,9 +110,16 @@ type testServer struct {
 	pool    *pool.Pool
 	backend *fakeBackend
 	client  *http.Client
+	// server 便于测试检查 launch gate 等内部状态。
+	server *Server
 }
 
 func newAPITestServer(t *testing.T, prewarm, max int, mutate func(*config.Config)) *testServer {
+	return newAPITestServerWith(t, prewarm, max, mutate)
+}
+
+// newAPITestServerWith 支持注入 Server 选项（例如假 AgentLauncher）。
+func newAPITestServerWith(t *testing.T, prewarm, max int, mutate func(*config.Config), opts ...Option) *testServer {
 	t.Helper()
 	dir := t.TempDir()
 	images := filepath.Join(dir, "images")
@@ -149,7 +156,8 @@ func newAPITestServer(t *testing.T, prewarm, max int, mutate func(*config.Config
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	httpServer := httptest.NewServer(New(cfg, p, 5*time.Second).Handler())
+	srv := New(cfg, p, 5*time.Second, opts...)
+	httpServer := httptest.NewServer(srv.Handler())
 	t.Cleanup(httpServer.Close)
 	if prewarm > 0 {
 		deadline := time.Now().Add(3 * time.Second)
@@ -160,7 +168,7 @@ func newAPITestServer(t *testing.T, prewarm, max int, mutate func(*config.Config
 			t.Fatalf("预热未完成: %#v", p.Stats())
 		}
 	}
-	return &testServer{url: httpServer.URL, pool: p, backend: backend, client: httpServer.Client()}
+	return &testServer{url: httpServer.URL, pool: p, backend: backend, client: httpServer.Client(), server: srv}
 }
 
 type envelope struct {

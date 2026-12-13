@@ -46,7 +46,8 @@ creating → ready → allocated → resetting(soft) → ready
 任意状态 → failed → 销毁重建
 ```
 
-`pool.json` 记录字段：`vmName/imageId/gameId/state/diffPath/createdAt/allocatedAt/readyAt/sessionId/resets/failures/lastError`。
+`pool.json` 记录字段：`vmName/imageId/gameId/state/diffPath/createdAt/allocatedAt/readyAt/resetAt/sessionId/resets/failures/lastError`。
+`resetAt` 是最近一次进入 `resetting` 的时间，巡检用它判定“重置超时”（不能用 `createdAt`，复用实例的创建时间可能已过去几小时）。
 node-agent 是唯一写者：进程内互斥 + `pool.json.lock` 文件锁，写入使用临时文件 + rename 原子替换。
 
 ## 3. 目录结构
@@ -219,7 +220,7 @@ Content-Type: application/json
 | GET | `/api/vms` | 全部 VM 快照与池汇总。 |
 | POST | `/api/vms` | 分配；命中返回 200，池空返回 202 + 排队信息。 |
 | POST | `/api/vms/{name}/launch` | 在已分配的 VM 内启动 cg-agent；同一 `sessionNo` 幂等。 |
-| POST | `/api/vms/{name}/release` | 释放；默认软重置回池，`{"reset":false}` 丢弃重建。 |
+| POST | `/api/vms/{name}/release` | 释放；默认软重置回池，`{"reset":false}` 丢弃重建；重复释放幂等（见下）。 |
 | POST | `/api/vms/{name}/reset?hard=1` | 管理端重置；`hard=1` 后台硬重置，默认软重置。 |
 | DELETE | `/api/vms/{name}?deleteDisk=true` | 销毁 VM，默认删除 L2 差分盘。 |
 | POST | `/api/pool/replenish` | 手动补池；`{"count":n}`，`count=0` 补到水位。 |
@@ -268,6 +269,26 @@ Content-Type: application/json
 - 虚拟机不存在返回 404，未分配/状态不是 `allocated` 返回 409；
 - 未配置 guest 凭据返回 **412** 与中文提示；超时返回 504，PowerShell Direct/启动失败返回 500 并带原因；
 - 启动后约 800ms 自检进程存活，进程立即退出（例如缺 DLL）会按失败返回。
+
+### 释放的幂等语义
+
+控制面重试/延迟到达的 release 不应误伤实例，`release` 按当前状态幂等处理：
+
+| 当前状态 | 响应 | action | 说明 |
+|---|---|---|---|
+| `allocated` | 200 / 202 | `soft_reset` / `hard_reset` / `destroy` | 正常释放，见上文阈值 |
+| `ready`（非 draining） | 200 | `noop` | 已回池（可能已被下一个会话复用），不再重置或销毁 |
+| `creating` | 202 | `cancel_create` | 解除会话绑定，创建完成后回到 `ready`，避免实例被已放弃的会话占用 |
+| `resetting` | 202 | `reset_in_progress` | 重置已在进行，不触发第二次重置 |
+| `failed` | 409 | — | 请调用 `DELETE` 销毁重建 |
+
+建议控制面在 release 请求体里带上分配的会话标识，节点会校验归属：
+
+```json
+{"reset": true, "sessionId": "CG202612130001"}
+```
+
+会话不一致返回 409，避免“旧会话的延迟释放”重置掉已经复用同一实例的新会话。
 
 PowerShell 调用示例：
 

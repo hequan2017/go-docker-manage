@@ -70,7 +70,12 @@ void Config::NormalizeServerUrl() {
     serverUrl = L"http://127.0.0.1:8090";
     return;
   }
-  if (!HasPrefixIW(serverUrl, L"http://") && !HasPrefixIW(serverUrl, L"https://")) {
+  if (HasPrefixIW(serverUrl, L"http://")) {
+    // 协议统一小写：播放器校验 --control 时只认 http://、https:// 前缀。
+    serverUrl = L"http://" + serverUrl.substr(7);
+  } else if (HasPrefixIW(serverUrl, L"https://")) {
+    serverUrl = L"https://" + serverUrl.substr(8);
+  } else {
     serverUrl = L"http://" + serverUrl;
   }
   while (!serverUrl.empty() && serverUrl.back() == L'/') {

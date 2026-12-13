@@ -37,6 +37,9 @@ class WsClient {
   bool connected() const { return connected_.load(); }
   bool WaitConnected(int timeout_ms);
   std::string last_error() const;
+  // 本端到信令服务器的出口 IPv4（连接成功后由 getsockname 得到）；未连接时为空串。
+  // agent 用它在 stream-info.host 里告诉播放端往哪个地址发 UDP（UDP 回退模式）。
+  std::string local_ip() const;
   const std::string& url() const { return url_; }
 
  private:
@@ -76,6 +79,7 @@ class WsClient {
   mutable std::mutex state_mutex_;
   std::condition_variable state_cv_;
   std::string last_error_;
+  std::string local_ip_;  // 受 state_mutex_ 保护
 };
 
 }  // namespace net

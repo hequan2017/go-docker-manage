@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList } from '../utils/data'
@@ -26,6 +27,7 @@ const loading = ref(false)
 const refreshing = ref(false)
 const metaLoading = ref(false)
 const refreshFailed = ref(false)
+const loadError = ref('')
 const statusFilter = ref('')
 const nodeFilter = ref('')
 const autoRefresh = ref(true)
@@ -72,9 +74,11 @@ async function fetchTasks({ silent = false } = {}) {
     tasks.value = asList(data)
     lastRefreshedAt.value = new Date()
     refreshFailed.value = false
+    loadError.value = ''
     syncDetail()
   } catch (error) {
     if (silent) refreshFailed.value = true
+    else loadError.value = '部署任务加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     if (silent) refreshing.value = false
     else loading.value = false
@@ -322,6 +326,8 @@ async function retry(row) {
         </el-button>
       </template>
     </PageHeader>
+
+    <LoadErrorAlert :message="loadError" />
 
     <section class="surface panel">
       <div class="toolbar">

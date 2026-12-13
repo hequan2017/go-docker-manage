@@ -32,6 +32,7 @@ player 输入 ──► WS 二进制帧 / DataChannel ──► SendInput
 | `src/transport/udp_transport.*` | UDP 路径：NVENC + Opus + 分片 |
 | `src/transport/webrtc_transport.*` | WebRTC：PeerConnection、轨道、DataChannel、offer/answer/ice |
 | `src/transport/webrtc_encoder.*` | `webrtc::VideoEncoder` + 编码器工厂（内部 NvencCore） |
+| `src/transport/offer_sdp_check.*` | offer SDP 自检（H264 payload/fmtp/rtcp-fb、m=application；纯字符串、可在主机上测） |
 | `src/transport/d3d11_video_frame_buffer.*` | `webrtc::VideoFrameBuffer` 子类（D3D11 纹理 / CPU NV12） |
 | `src/capture/dxgi_capture.*` | 桌面复制、ACCESS_LOST 重建、CPU/GPU 两条 NV12 路径 |
 | `src/capture/frame_queue.*` | 有界帧队列（3）+ 缓冲复用 |
@@ -163,8 +164,12 @@ WS 收线程（WsClient）      信令 JSON / 输入二进制 → 启动停止�
 5. 输入：WS 二进制帧（`InputEvent`，22 字节，一帧可含多个）或 DataChannel `input`/`input-fast`。
 6. 统计：`stats{type,side:"agent",fps,bitrateKbps,captureMs,encodeMs,queueMs,rttMs,droppedFrames,...}`。
 
-> `stream-info` 追加了 `transport`、`zeroCopy`、`gop`、`encoder`、`agentVersion` 字段（协议允许追加）；
+> `stream-info` 追加了 `transport`、`zeroCopy`、`gop`、`encoder`、`agentVersion`、`host` 字段（协议允许追加）；
+> `host` 是本端到信令的出口 IPv4，UDP 回退模式下播放端据此发 `client-ready`。
 > `audio` 在 `--no-audio` 时为 `null`。
+> WebRTC 模式现在把 `--bitrate/--fps` 落到 `PeerConnection::SetBitrate` 与视频 sender 的
+> `max_framerate` 上；offer 生成后会把 H264 PT 顺序、`profile-level-id`、`rtcp-fb nack/pli`、
+> `m=application/sctp-port` 打进日志（`offer SDP 自检…`），联调先看这一行。
 
 ## 验证步骤
 

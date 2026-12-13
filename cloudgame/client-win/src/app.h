@@ -77,8 +77,9 @@ class App {
   void StartSession(long long gameId, const std::wstring& quality);
   void StopSession(long long sessionId);
 
+  // sessionId 用于把控制面心跳参数（--control/--control-token/--session-id）透传给播放器。
   bool LaunchPlayer(const std::wstring& wsUrl, const std::wstring& sessionNo,
-                    const std::wstring& token, std::wstring& fullCommand);
+                    const std::wstring& token, long long sessionId, std::wstring& fullCommand);
 
   // 辅助
   Reply Decode(const HttpResponse& response) const;

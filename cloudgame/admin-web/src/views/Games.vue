@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList, tagList } from '../utils/data'
@@ -18,6 +19,7 @@ const loading = ref(false)
 const saving = ref(false)
 const updatingId = ref(null)
 const games = ref([])
+const loadError = ref('')
 const keyword = ref('')
 const categoryFilter = ref('')
 
@@ -45,10 +47,19 @@ function defaultForm() {
 
 const form = reactive(defaultForm())
 
+// 控制面 priceLimitCents = 10000，即单价上限 ¥100/分钟，最低 1 分；
+// 这里按同样的边界校验，避免填了能通过前端却必然被后端 400 拒绝的价格。
+const PRICE_MAX_YUAN = 100
+
 function validatePrice(rule, value, callback) {
   const num = Number(value)
-  if (!Number.isFinite(num) || num < 0) return callback(new Error('单价不能为负数'))
-  if (num > 1000) return callback(new Error('单价过高，请确认单位为「元/分钟」'))
+  if (!Number.isFinite(num) || num <= 0) {
+    return callback(new Error('单价必须大于 0（最低 0.01 元/分钟）'))
+  }
+  if (toCents(num) < 1) return callback(new Error('单价至少 1 分/分钟'))
+  if (num > PRICE_MAX_YUAN) {
+    return callback(new Error('单价不能超过 100 元/分钟（控制面上限 10000 分）'))
+  }
   callback()
 }
 
@@ -127,10 +138,12 @@ function firstChar(name) {
 async function load() {
   if (loading.value) return
   loading.value = true
+  loadError.value = ''
   try {
     games.value = asList(await adminApi.games())
   } catch (error) {
     // 提示由 axios 拦截器统一处理
+    loadError.value = '游戏列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     loading.value = false
   }
@@ -292,6 +305,8 @@ onMounted(load)
       </template>
     </PageHeader>
 
+    <LoadErrorAlert :message="loadError" />
+
     <section class="surface panel">
       <div class="toolbar">
         <el-input
@@ -402,13 +417,14 @@ onMounted(load)
           <el-form-item label="单价（元 / 分钟）" prop="priceYuan">
             <el-input-number
               v-model="form.priceYuan"
-              :min="0"
-              :max="1000"
+              :min="0.01"
+              :max="PRICE_MAX_YUAN"
               :precision="2"
               :step="0.01"
               controls-position="right"
               class="full-width"
             />
+            <div class="form-hint">控制面按分存储，单价范围 0.01–100 元/分钟。</div>
           </el-form-item>
           <el-form-item label="排序权重">
             <el-input-number
@@ -530,6 +546,13 @@ onMounted(load)
 
 .full-width {
   width: 100%;
+}
+
+.form-hint {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-400);
 }
 
 @media (max-width: 720px) {

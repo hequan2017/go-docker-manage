@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -23,7 +24,9 @@
 #include "api/media_types.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_error.h"
+#include "api/rtp_parameters.h"
 #include "api/rtp_receiver_interface.h"
+#include "api/rtp_sender_interface.h"
 #include "api/rtp_transceiver_interface.h"
 #include "api/scoped_refptr.h"
 #include "api/video/rotation.h"
@@ -36,6 +39,7 @@
 #include "rtc_base/thread.h"
 
 #include "transport/d3d11_video_frame_buffer.h"
+#include "transport/offer_sdp_check.h"
 #include "transport/webrtc_encoder.h"
 #include "util/log.h"
 #include "util/win_util.h"
@@ -52,7 +56,11 @@ class CapturedVideoSource : public webrtc::VideoTrackSource {
 
   void PushFrame(const webrtc::VideoFrame& frame) { OnFrame(frame); }
 
-  CapturedVideoSource() : webrtc::VideoTrackSource(/*remote=*/false) {}
+  CapturedVideoSource() : webrtc::VideoTrackSource(/*remote=*/false) {
+    // 自定义视频源的初始状态是 kInitializing，必须显式置为 kLive；
+    // 否则 VideoTrack/VideoStreamEncoder 会认为源还没准备好，推帧不生效（黑屏）。
+    SetState(webrtc::MediaSourceInterface::kLive);
+  }
 };
 
 // ---------------------------------------------------------------- 音频
@@ -268,6 +276,7 @@ struct WebRtcTransport::Impl {
 
   rtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;
   rtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;
+  rtc::scoped_refptr<webrtc::RtpSenderInterface> video_sender;
   rtc::scoped_refptr<CapturedVideoSource> video_source;
   rtc::scoped_refptr<webrtc::VideoTrackInterface> video_track;
   rtc::scoped_refptr<PcmAudioSource> audio_source;
@@ -299,6 +308,7 @@ struct WebRtcTransport::Impl {
   bool PostOnSignalingThread(std::function<void()> task);
   void ClosePeerConnectionOnSignalingThread();
   void CreatePeerConnectionOnSignalingThread(bool* ok, std::string* error);
+  void ApplySenderParametersOnSignalingThread();
   void CreateOfferOnSignalingThread();
   void PrepareOfferOnSignalingThread();
   void RebuildPeerConnectionOnSignalingThread(const char* reason);
@@ -339,6 +349,7 @@ void WebRtcTransport::Impl::ClosePeerConnectionOnSignalingThread() {
     input_fast_channel->Close();
     input_fast_channel = nullptr;
   }
+  video_sender = nullptr;
   if (video_track) video_track->set_enabled(false);
   video_track = nullptr;
   {
@@ -405,10 +416,11 @@ void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std:
     *error = std::string("添加视频轨道失败: ") + video_result.error().message();
     return;
   }
+  video_sender = video_result.value();
   if (descriptor.audio) {
     auto audio_result = pc->AddTrack(audio_track, {"cg-stream"}, init);
     if (!audio_result.ok()) {
-      CG_LOG_WARN("添加音频轨道失败（将无声音）: %s", audio_result.error().message());
+      CG_LOG_WARN("添加音频轨道失败（将无声音）: %s", audio_result.error().message().c_str());
     }
   }
 
@@ -442,7 +454,40 @@ void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std:
   });
   input_fast_channel->RegisterObserver(input_fast_observer.get());
 
+  // 码率/帧率必须按 --bitrate/--fps 下发，否则 WebRTC 用默认值（起始几百 kbps、30fps），
+  // 与 stream-info 宣称的档位不一致，画质和流畅度都会明显低于配置。
+  ApplySenderParametersOnSignalingThread();
+
   *ok = true;
+}
+
+// 把命令行档位（--bitrate/--fps）落到 PeerConnection 与视频 RtpSender 上：
+//   - SetBitrate：start=max=目标值，min=目标的 1/4（留下降码率空间，GCC 仍可在区间内调整）
+//   - encodings[0].max_framerate：让 VideoStreamEncoder 按 --fps 分配帧率（默认是 30）
+// 失败只告警：退回 libwebrtc 默认行为，不影响首连。
+void WebRtcTransport::Impl::ApplySenderParametersOnSignalingThread() {
+  if (!pc) return;
+  if (descriptor.bitrate_kbps > 0) {
+    const int min_kbps = std::max(500, descriptor.bitrate_kbps / 4);
+    webrtc::PeerConnectionInterface::BitrateSettings bitrate;
+    bitrate.start_bitrate_bps = descriptor.bitrate_kbps * 1000;
+    bitrate.max_bitrate_bps = descriptor.bitrate_kbps * 1000;
+    bitrate.min_bitrate_bps = min_kbps * 1000;
+    (void)pc->SetBitrate(bitrate);
+    CG_LOG_INFO("WebRTC 码率区间: %d-%d kbps（起始 %d）", min_kbps, descriptor.bitrate_kbps,
+                descriptor.bitrate_kbps);
+  }
+  if (!video_sender || descriptor.fps <= 0) return;
+  webrtc::RtpParameters parameters = video_sender->GetParameters();
+  if (parameters.encodings.empty()) return;
+  parameters.encodings[0].max_framerate = static_cast<double>(descriptor.fps);
+  webrtc::RTCError error = video_sender->SetParameters(parameters);
+  if (!error.ok()) {
+    CG_LOG_WARN("设置视频 max_framerate=%d 失败（沿用 WebRTC 默认帧率）: %s", descriptor.fps,
+                error.message().c_str());
+  } else {
+    CG_LOG_INFO("WebRTC 视频帧率上限: %d fps", descriptor.fps);
+  }
 }
 
 void WebRtcTransport::Impl::CreateOfferOnSignalingThread() {
@@ -463,14 +508,21 @@ void WebRtcTransport::Impl::CreateOfferOnSignalingThread() {
         rtc::scoped_refptr<SetSdpObserver> set_observer = SetSdpObserver::Create(
             []() { CG_LOG_INFO("本地 SDP 已设置，等待 answer"); },
             [](const std::string& error) { CG_LOG_ERROR("%s", error.c_str()); });
-        if (pc) pc->SetLocalDescription(set_observer.get(), desc);  // desc 所有权转移给 WebRTC
-        CG_LOG_INFO("本地 offer 已生成（%zu 字节），经信令发送", sdp.size());
+        if (!pc) {
+          // 建连/关闭竞态：没有 PC 时 desc 仍归本函数所有，必须释放，否则泄漏。
+          delete desc;
+          CG_LOG_WARN("offer 生成期间 PeerConnection 已释放，丢弃本次 offer");
+          return;
+        }
+        pc->SetLocalDescription(set_observer.get(), desc);  // desc 所有权转移给 WebRTC
+        LogOfferSdp(sdp);
+        CG_LOG_INFO("本地 offer 已生成并经信令发送（H264/DataChannel 见上一条自检日志）");
         if (callbacks.on_local_offer) callbacks.on_local_offer(sdp);
       },
       [this](webrtc::RTCError error) {
         // 允许后续 peer-joined 再试：否则一次 CreateOffer 失败会让会话永久停在“等 offer”。
         offer_created = false;
-        CG_LOG_ERROR("创建 offer 失败（下次 peer-joined 会重试）: %s", error.message());
+        CG_LOG_ERROR("创建 offer 失败（下次 peer-joined 会重试）: %s", error.message().c_str());
       });
 
   pc->CreateOffer(observer.get(), options);
@@ -843,7 +895,11 @@ void WebRtcTransport::OnRemoteAnswer(const std::string& sdp, std::string* err) {
       return;
     }
     rtc::scoped_refptr<SetSdpObserver> observer = SetSdpObserver::Create(
-        []() { CG_LOG_INFO("远端 answer 已设置，开始 ICE 连通性检查"); },
+        [&im]() {
+          CG_LOG_INFO("远端 answer 已设置，开始 ICE 连通性检查");
+          // 协商完成后 encodings 才稳定：这里再下发一次 --fps（SetBitrate 在建立 PC 时已设置）。
+          im.ApplySenderParametersOnSignalingThread();
+        },
         [](const std::string& error) { CG_LOG_ERROR("%s", error.c_str()); });
     im.pc->SetRemoteDescription(observer.get(), description.release());
   });
@@ -926,8 +982,11 @@ TransportStats WebRtcTransport::stats() const {
   if (sample_delta > 0) {
     out.encode_ms = static_cast<double>(encode_us - im.last_encode_us) / static_cast<double>(sample_delta) / 1000.0;
   }
+  out.frames_sent = frames;
   out.bytes_sent = bytes;
   out.keyframes = im.counters->keyframes.load();
+  // 音频由 WebRTC 内部 Opus 编码，取不到编码后字节数：audioKbps 保持 0（宁缺勿错）。
+  out.audio_kbps = 0;
   im.last_frames = frames;
   im.last_bytes = bytes;
   im.last_encode_us = encode_us;

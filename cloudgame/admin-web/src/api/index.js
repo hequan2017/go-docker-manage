@@ -46,7 +46,8 @@ http.interceptors.response.use(
     const body = error.response?.data
     let message = body?.msg || error.message || '请求失败'
     if (error.code === 'ECONNABORTED') message = '请求超时，请稍后重试'
-    if (error.message === 'Network Error') message = '网络连接失败，请确认控制面（:8090）已启动'
+    // 不写死端口：开发/联调可能用 18091、容器内为 8090，由部署方式决定。
+    if (error.message === 'Network Error') message = '网络连接失败，请确认控制面服务已启动且地址可达'
     error.bizMessage = message
     error.status = status
     if (status === 401) {

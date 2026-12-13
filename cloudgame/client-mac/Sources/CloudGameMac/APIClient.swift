@@ -71,6 +71,10 @@ final class APIClient {
             throw APIError.invalidURL
         }
 
+        // 登录/注册本身也用 401 表示“用户名或密码错误”，不能当成令牌过期，
+        // 否则用户看到的是“登录已过期”而不是服务端的中文提示。
+        let isAuthEndpoint = path.hasPrefix("api/auth/")
+
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let token, !token.isEmpty {
@@ -96,7 +100,7 @@ final class APIClient {
         guard let http = response as? HTTPURLResponse else {
             throw APIError.transport("未收到 HTTP 响应")
         }
-        if http.statusCode == 401 {
+        if http.statusCode == 401 && !isAuthEndpoint {
             throw APIError.unauthorized
         }
 
@@ -104,7 +108,7 @@ final class APIClient {
         if let dict = body as? [String: Any] {
             let code = integer(dict["code"]) ?? (http.statusCode == 200 ? 0 : http.statusCode)
             let message = (dict["msg"] as? String) ?? (dict["message"] as? String)
-            if code == 401 {
+            if code == 401 && !isAuthEndpoint {
                 throw APIError.unauthorized
             }
             if code != 0 {

@@ -58,7 +58,7 @@ func (p *Pool) healthLoop() {
 		case <-p.stopCh:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), p.opts.OpTimeout)
+			ctx, cancel := p.opContext(p.opts.OpTimeout)
 			p.reconcileActual(ctx)
 			cancel()
 		}
@@ -176,9 +176,7 @@ func (p *Pool) launchCreate(name string) {
 	p.mu.Lock()
 	vm, ok := p.vms[name]
 	if !ok || vm.State != StateCreating || p.closing {
-		if p.activeCreates > 0 {
-			p.activeCreates--
-		}
+		p.releaseCreateSlotLocked()
 		p.mu.Unlock()
 		return
 	}
@@ -187,17 +185,26 @@ func (p *Pool) launchCreate(name string) {
 	go func() {
 		defer p.wg.Done()
 		p.runCreate(name)
-		p.mu.Lock()
-		p.activeCreates--
-		p.mu.Unlock()
 		p.triggerFill()
 	}()
+}
+
+// releaseCreateSlotLocked 归还一个并发创建名额；调用方必须持有 p.mu。
+// 名额在虚拟机离开 creating 状态时立即归还（而不是等协程退出），
+// 否则刚创建完成的瞬间 fillTargets/Replenish 会误判没有并发额度而少补实例。
+func (p *Pool) releaseCreateSlotLocked() {
+	if p.activeCreates > 0 {
+		p.activeCreates--
+	}
 }
 
 func (p *Pool) runCreate(name string) {
 	select {
 	case p.createSem <- struct{}{}:
 	case <-p.stopCh:
+		p.mu.Lock()
+		p.releaseCreateSlotLocked()
+		p.mu.Unlock()
 		return
 	}
 	defer func() { <-p.createSem }()
@@ -205,6 +212,7 @@ func (p *Pool) runCreate(name string) {
 	p.mu.Lock()
 	vm, ok := p.vms[name]
 	if !ok || vm.State != StateCreating {
+		p.releaseCreateSlotLocked()
 		p.mu.Unlock()
 		return
 	}
@@ -217,7 +225,7 @@ func (p *Pool) runCreate(name string) {
 		p.failCreate(name, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), p.opts.OpTimeout)
+	ctx, cancel := p.opContext(p.opts.OpTimeout)
 	defer cancel()
 	spec := hyperv.VMSpec{
 		Name:       snapshot.Name,
@@ -243,6 +251,7 @@ func (p *Pool) runCreate(name string) {
 	p.mu.Lock()
 	cur, ok := p.vms[name]
 	if !ok || cur.State != StateCreating {
+		p.releaseCreateSlotLocked()
 		p.mu.Unlock()
 		return
 	}
@@ -258,6 +267,7 @@ func (p *Pool) runCreate(name string) {
 	}
 	p.consecutiveFailures = 0
 	p.degraded = false
+	p.releaseCreateSlotLocked()
 	p.persistLocked()
 	p.writeSessionStateLocked(cur)
 	p.mu.Unlock()
@@ -268,6 +278,7 @@ func (p *Pool) failCreate(name string, cause error) {
 	p.mu.Lock()
 	vm, ok := p.vms[name]
 	if !ok {
+		p.releaseCreateSlotLocked()
 		p.mu.Unlock()
 		return
 	}
@@ -287,6 +298,7 @@ func (p *Pool) failCreate(name string, cause error) {
 		backoff = 5 * time.Second
 	}
 	p.fillPauseUntil = p.now().Add(backoff)
+	p.releaseCreateSlotLocked()
 	p.persistLocked()
 	p.writeSessionStateLocked(vm)
 	p.mu.Unlock()
@@ -318,7 +330,7 @@ func (p *Pool) reconcileActual(ctx context.Context) {
 				p.markFailedLocked(vm, "Hyper-V 中已找不到该虚拟机")
 				cleanupNames = append(cleanupNames, name)
 			case StateCreating, StateResetting:
-				if p.now().Sub(vm.CreatedAt) > p.opts.OpTimeout {
+				if p.now().Sub(p.stateEnteredAtLocked(vm)) > p.opts.OpTimeout {
 					p.markFailedLocked(vm, "创建/重置超时，Hyper-V 中找不到虚拟机")
 					cleanupNames = append(cleanupNames, name)
 				}
@@ -346,7 +358,7 @@ func (p *Pool) reconcileActual(ctx context.Context) {
 				cleanupNames = append(cleanupNames, name)
 			}
 		case StateCreating, StateResetting:
-			if p.now().Sub(vm.CreatedAt) > p.opts.OpTimeout {
+			if p.now().Sub(p.stateEnteredAtLocked(vm)) > p.opts.OpTimeout {
 				p.markFailedLocked(vm, "创建/重置超时")
 				cleanupNames = append(cleanupNames, name)
 			}
@@ -459,7 +471,7 @@ func (p *Pool) cleanupVM(name string) {
 	p.mu.Unlock()
 
 	start := p.now()
-	ctx, cancel := context.WithTimeout(context.Background(), p.opts.OpTimeout)
+	ctx, cancel := p.opContext(p.opts.OpTimeout)
 	err := p.backend.Destroy(ctx, name, diskPath, true)
 	cancel()
 
@@ -521,7 +533,7 @@ func (p *Pool) hardResetAsync(name string) {
 			p.failReset(name, err)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), p.opts.OpTimeout)
+		ctx, cancel := p.opContext(p.opts.OpTimeout)
 		defer cancel()
 		start := p.now()
 		if err := p.backend.HardReset(ctx, hyperv.HardResetRequest{VMName: name, L1Path: l1, L2Path: snapshot.DiffPath}); err != nil {
@@ -539,6 +551,7 @@ func (p *Pool) hardResetAsync(name string) {
 		cur.SessionID = ""
 		cur.AllocatedAt = nil
 		cur.ReadyAt = &now
+		cur.ResetAt = nil
 		cur.Resets = 0
 		cur.LastError = ""
 		p.consecutiveFailures = 0
@@ -570,6 +583,17 @@ func (p *Pool) failReset(name string, cause error) {
 	p.mu.Unlock()
 	logx.Errorf("硬重置失败：%s：%v（将在巡检中销毁重建）", name, cause)
 	p.triggerFill()
+}
+
+// stateEnteredAtLocked 返回虚拟机进入当前状态的起始时间。
+// creating 用 CreatedAt（预留记录时写入）；resetting 必须用 ResetAt，
+// 否则复用实例的 CreatedAt 可能在几小时前，正常硬重置会被巡检误判为超时并销毁。
+// 调用方必须持有 p.mu。
+func (p *Pool) stateEnteredAtLocked(vm *VM) time.Time {
+	if vm.State == StateResetting && vm.ResetAt != nil {
+		return *vm.ResetAt
+	}
+	return vm.CreatedAt
 }
 
 func (p *Pool) vmPrefix() string {

@@ -170,6 +170,15 @@ func (s *Server) handleNodeAgentTaskResult(w http.ResponseWriter, r *http.Reques
 	if p.Message != nil {
 		message = truncateRunes(strings.TrimSpace(*p.Message), 255)
 	}
+	// 节点代理通常只回报终态、不带 message；此时不能沿用控制面写的“节点正在执行”，
+	// 否则后台会把已经结束的任务显示成仍在执行。
+	if p.Message == nil || strings.TrimSpace(message) == "" {
+		if status == store.DeploySuccess {
+			message = "执行成功"
+		} else {
+			message = "执行失败"
+		}
+	}
 	now := time.Now()
 	res := s.db.Model(&store.DeployTask{}).
 		Where("id = ? AND status = ?", task.ID, store.DeployRunning).

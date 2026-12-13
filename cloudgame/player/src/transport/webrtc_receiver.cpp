@@ -39,6 +39,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -238,13 +239,19 @@ class H264DecoderAdapter : public webrtc::VideoDecoder {
 
   int32_t Decode(const webrtc::EncodedImage& input, bool missing_frames,
                  int64_t render_time_ms) override {
-    (void)missing_frames;
     (void)render_time_ms;
     if (!configured_) {
       Settings settings;
       if (!Configure(settings)) return -1;
     }
     if (input.data() == nullptr || input.size() == 0) return 0;
+    if (missing_frames) {
+      // libwebrtc 在 RTP 丢包造成参考帧链断裂时会置 missing_frames。
+      // 不清空参考帧的话，后续 P 帧会半基于错帧继续解，画面花屏直到下一个 IDR；
+      // 这里 flush 解码器并请求 IDR（App 侧 1 秒节流）。
+      decoder_.Reset();
+      if (on_decode_error_) on_decode_error_();
+    }
 
     // libwebrtc 的 H.264 depacketizer 输出 Annex-B，可直接交给 FFmpeg。
     std::vector<DecodedFrame> frames;
@@ -311,7 +318,22 @@ class H264DecoderFactory : public webrtc::VideoDecoderFactory {
         on_decode_error_(std::move(on_decode_error)) {}
 
   std::vector<webrtc::SdpVideoFormat> GetSupportedFormats() const override {
-    return {webrtc::SdpVideoFormat("H264")};
+    // answer 的 H264 PT/fmtp 由这里声明的能力决定。只回一个不带参数的 "H264" 时，
+    // libwebrtc 生成的 answer 可能与 agent（NVENC，packetization-mode=1）offer 里的
+    // fmtp 对不上：profile 不匹配会让该 PT 被过滤、packetization-mode 缺失会让对端
+    // 误按单 NAL 组包。这里显式声明 4 个常用 profile + packetization-mode=1，
+    // 保证 agent offer 的任一 H264 PT 都能在 answer 里被接受（本端 FFmpeg 解码器
+    // 支持全部这些 profile，声明不会缩小实际可解码范围）。
+    static const char* const kProfiles[] = {"42001f", "42e01f", "4d001f", "64001f"};
+    std::vector<webrtc::SdpVideoFormat> formats;
+    formats.reserve(sizeof(kProfiles) / sizeof(kProfiles[0]));
+    for (const char* profile : kProfiles) {
+      formats.emplace_back("H264", std::map<std::string, std::string>{
+                                       {"profile-level-id", profile},
+                                       {"level-asymmetry-allowed", "1"},
+                                       {"packetization-mode", "1"}});
+    }
+    return formats;
   }
 
   std::unique_ptr<webrtc::VideoDecoder> CreateVideoDecoder(
@@ -776,8 +798,10 @@ void WebRtcReceiver::Impl::ApplyRemoteDescription(
         FlushPendingIce();
         if (on_success) on_success();
       },
-      [](const std::string& message) {
+      [this](const std::string& message) {
         CG_LOG_ERROR("SetRemoteDescription 失败：%s", message.c_str());
+        // 协商失败不能只写日志：否则界面一直停在“等待 offer”，用户误以为对端没发。
+        if (callbacks_.on_state) callbacks_.on_state("WebRTC 协商失败：" + message);
       });
   peer_connection_->SetRemoteDescription(observer.get(), description.release());
 }
@@ -846,8 +870,9 @@ void WebRtcReceiver::Impl::CreateAnswer() {
             });
         peer_connection_->SetLocalDescription(set_observer.get(), description);
       },
-      [](const std::string& message) {
+      [this](const std::string& message) {
         CG_LOG_ERROR("CreateAnswer 失败：%s", message.c_str());
+        if (callbacks_.on_state) callbacks_.on_state("WebRTC answer 生成失败：" + message);
       });
   webrtc::PeerConnectionInterface::RTCOfferAnswerOptions options;
   peer_connection_->CreateAnswer(observer.get(), options);

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
+import LoadErrorAlert from '../components/LoadErrorAlert.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList } from '../utils/data'
@@ -18,6 +19,7 @@ const loading = ref(false)
 const saving = ref(false)
 const statusUpdatingId = ref(null)
 const images = ref([])
+const loadError = ref('')
 
 // 服务端支持 kind/status 过滤，这里一次拉全量后在本地筛选：
 // 既能给父镜像下拉框保留完整数据，也能在筛选时继续展示各状态计数。
@@ -135,10 +137,12 @@ function statusAction(row) {
 async function load() {
   if (loading.value) return
   loading.value = true
+  loadError.value = ''
   try {
     images.value = asList(await adminApi.images())
   } catch (error) {
     // 提示由 axios 拦截器统一处理
+    loadError.value = '镜像列表加载失败：' + (error.bizMessage || '未知错误')
   } finally {
     loading.value = false
   }
@@ -272,6 +276,8 @@ onMounted(load)
         </el-button>
       </template>
     </PageHeader>
+
+    <LoadErrorAlert :message="loadError" />
 
     <section class="surface panel">
       <div class="toolbar">

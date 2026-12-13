@@ -13,6 +13,8 @@ const TREND_DAYS = 7
 const loading = ref(false)
 const loadError = ref('')
 const hasLoaded = ref(false)
+// stats 接口单独失败时，列表接口仍可能成功；此时 KPI 不能用 0 冒充真实统计。
+const statsOk = ref(false)
 const rawStats = ref(null)
 const sessions = ref([])
 const orders = ref([])
@@ -57,7 +59,7 @@ const stats = computed(() => {
 
 const cards = computed(() => {
   const value = stats.value
-  const ready = hasLoaded.value
+  const ready = hasLoaded.value && statsOk.value
   return [
     {
       key: 'online',
@@ -205,7 +207,12 @@ async function load() {
     ])
     const [statsResult, sessionsResult, ordersResult] = results
 
-    if (statsResult.status === 'fulfilled') rawStats.value = statsResult.value || {}
+    if (statsResult.status === 'fulfilled') {
+      rawStats.value = statsResult.value || {}
+      statsOk.value = true
+    } else {
+      statsOk.value = false
+    }
     if (sessionsResult.status === 'fulfilled') sessions.value = asList(sessionsResult.value)
     if (ordersResult.status === 'fulfilled') orders.value = asList(ordersResult.value)
 

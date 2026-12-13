@@ -12,7 +12,8 @@ final class AppState: ObservableObject {
     }
 
     static let defaultServer = "http://127.0.0.1:8090"
-    static let qualityOptions = ["720p60", "1080p60", "2K60", "2K144", "4K144"]
+    // 与控制面 stream.ResolveTier 保持一致（大小写不敏感），4K60 也补上，避免大厅缺档位。
+    static let qualityOptions = ["720p60", "1080p60", "2K60", "2K144", "4K60", "4K144"]
 
     @Published var serverURLText: String
     @Published var quality: String {
@@ -38,11 +39,15 @@ final class AppState: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let savedServer = defaults.string(forKey: Keys.server) ?? Self.defaultServer
+        let rawServer = (defaults.string(forKey: Keys.server) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedServer = rawServer.isEmpty ? Self.defaultServer : rawServer
         let savedToken = defaults.string(forKey: Keys.token)
-        let savedQuality = defaults.string(forKey: Keys.quality) ?? "1080p60"
+        let rawQuality = defaults.string(forKey: Keys.quality) ?? "1080p60"
+        // 画质档位必须是控制面支持的枚举，历史值或手改值无效时回落到 1080p60。
+        let savedQuality = Self.qualityOptions.contains(rawQuality) ? rawQuality : "1080p60"
         let normalized = Self.normalizedBaseURL(savedServer) ?? URL(string: Self.defaultServer + "/")!
-        self.serverURLText = savedServer
+        // 界面展示也统一成规范化地址（补协议、补末尾斜杠），与 APIClient 使用的一致。
+        self.serverURLText = Self.normalizedBaseURL(savedServer)?.absoluteString ?? savedServer
         self.quality = savedQuality
         self.token = savedToken
         self.api = APIClient(baseURL: normalized, token: savedToken)
@@ -55,6 +60,8 @@ final class AppState: ObservableObject {
         guard !hasStarted else { return }
         hasStarted = true
         guard token != nil else { return }
+        // 本地保存的服务器地址可能被手改成非法值；这里先规范化，失败就直接提示。
+        guard prepareAPI() else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -101,11 +108,7 @@ final class AppState: ObservableObject {
                 "api/auth/login",
                 json: ["username": name, "password": password]
             )
-            token = response.token
-            api.token = response.token
-            user = response.user
-            isLoggedIn = true
-            defaults.set(response.token, forKey: Keys.token)
+            try applyLogin(response)
             await refreshGames()
             await loadSessions()
         } catch {
@@ -128,23 +131,40 @@ final class AppState: ObservableObject {
             var payload: [String: Any] = ["username": name, "password": password]
             let nick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
             if !nick.isEmpty { payload["nickname"] = nick }
-            try await api.requestVoid("POST", "api/auth/register", json: payload)
-            // 注册接口不保证返回令牌，注册成功后统一走一次登录，避免绑定两套响应形状。
-            let response: LoginResponse = try await api.request(
-                "POST",
-                "api/auth/login",
-                json: ["username": name, "password": password]
-            )
-            token = response.token
-            api.token = response.token
-            user = response.user
-            isLoggedIn = true
-            defaults.set(response.token, forKey: Keys.token)
+            do {
+                // 当前控制面注册接口直接返回 {token,user}，省掉一次登录往返。
+                let response: LoginResponse = try await api.request(
+                    "POST",
+                    "api/auth/register",
+                    json: payload
+                )
+                try applyLogin(response)
+            } catch APIError.decoding {
+                // 兼容只返回 user/空 data 的注册实现：注册已成功，再用同一凭据登录一次。
+                let response: LoginResponse = try await api.request(
+                    "POST",
+                    "api/auth/login",
+                    json: ["username": name, "password": password]
+                )
+                try applyLogin(response)
+            }
             await refreshGames()
             await loadSessions()
         } catch {
             handle(error)
         }
+    }
+
+    /// 统一处理登录/注册返回的令牌与用户信息，避免两条流程各写一份。
+    private func applyLogin(_ response: LoginResponse) throws {
+        guard !response.token.isEmpty else {
+            throw APIError.decoding("登录响应缺少 token")
+        }
+        token = response.token
+        api.token = response.token
+        user = response.user
+        isLoggedIn = true
+        defaults.set(response.token, forKey: Keys.token)
     }
 
     /// 退出登录前先结束进行中的会话，避免继续计费。
@@ -179,6 +199,8 @@ final class AppState: ObservableObject {
         errorMessage = nil
         defer { isBusy = false }
         await refreshMe()
+        // refreshMe 遇到 401 会直接清理登录态，后续列表请求不必再发。
+        guard isLoggedIn else { return }
         await refreshGames()
         await loadSessions()
     }
@@ -205,8 +227,19 @@ final class AppState: ObservableObject {
 
     private func loadSessions() async {
         do {
-            let list: ListEnvelope<Session> = try await api.request("GET", "api/sessions?status=running&limit=20")
-            sessions = list.items
+            // 进行中/排队中/欠费都要能看到：arrears 需要用户主动结束，creating 需要提示等待。
+            var merged: [Session] = []
+            var seen = Set<Int64>()
+            for status in ["running", "creating", "arrears"] {
+                let list: ListEnvelope<Session> = try await api.request(
+                    "GET",
+                    "api/sessions?status=\(status)&limit=20"
+                )
+                for item in list.items where seen.insert(item.id).inserted {
+                    merged.append(item)
+                }
+            }
+            sessions = merged.sorted { $0.id > $1.id }
         } catch {
             handle(error)
         }
@@ -263,7 +296,8 @@ final class AppState: ObservableObject {
                 session: session,
                 stream: stream,
                 gameName: session.gameName ?? "云游戏",
-                remainingSeconds: response.remainingSeconds
+                // ticket 接口不返回剩余时长，用会话列表里的 remainingSeconds 兜底，避免 HUD 显示 "--"。
+                remainingSeconds: response.remainingSeconds ?? session.remainingSeconds.map { Int($0) }
             )
             await refreshMe()
         } catch {
@@ -402,6 +436,12 @@ final class AppState: ObservableObject {
                 handle(error)
                 return
             }
+            // 服务端已判定会话结束（40903 状态不允许心跳 / 40400 会话不存在）：
+            // 本地直接收尾，不要继续用无效会话刷心跳，也不要误报“结束请求失败”。
+            if isSessionFinished(error) {
+                await finishFinishedSession(model, status: "会话已在服务端结束")
+                return
+            }
             model.heartbeatFailures += 1
             if model.heartbeatFailures == 3 {
                 statusMessage = "心跳连续失败，请检查到控制面的网络。"
@@ -410,6 +450,28 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - 地址与辅助
+
+    /// 判断错误是否表示“服务端会话已结束/不存在”。
+    private func isSessionFinished(_ error: Error) -> Bool {
+        if case APIError.server(let code, _) = error {
+            // 与控制面 api.CodeSessionState / CodeNotFound 对齐。
+            return code == 40903 || code == 40400
+        }
+        return false
+    }
+
+    /// 会话已在服务端结束时的本地收尾：不再调用 stop，直接关窗并刷新列表/余额。
+    private func finishFinishedSession(_ model: PlayerSessionModel, status: String) async {
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        model.isStopping = true
+        model.statusText = status
+        closePlayerWindow()
+        player = nil
+        statusMessage = status
+        await loadSessions()
+        await refreshMe()
+    }
 
     var serverLabel: String { serverURLText }
 
@@ -472,15 +534,23 @@ final class AppState: ObservableObject {
     }
 
     /// 播放页地址：<server>/player/?ws=...&token=...&session=...
+    /// session 必须与播放令牌 payload 的 sid 一致（控制面签发的是 sessionNo，如 CG202612130001），
+    /// 否则 signaling 会以 4004/session_mismatch 拒绝连接。
     static func playerURL(base: URL, session: Session, stream: Stream) -> URL? {
         var text = base.absoluteString
         if !text.hasSuffix("/") { text += "/" }
         text += "player/"
+        let sessionID: String
+        if let sessionNo = session.sessionNo, !sessionNo.isEmpty {
+            sessionID = sessionNo
+        } else {
+            sessionID = String(session.id)
+        }
         guard var components = URLComponents(string: text) else { return nil }
         components.queryItems = [
             URLQueryItem(name: "ws", value: stream.wsUrl),
             URLQueryItem(name: "token", value: stream.token),
-            URLQueryItem(name: "session", value: String(session.id))
+            URLQueryItem(name: "session", value: sessionID)
         ]
         return components.url
     }

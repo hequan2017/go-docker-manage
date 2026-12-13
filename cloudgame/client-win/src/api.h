@@ -44,7 +44,9 @@ class ApiClient {
   std::wstring token() const;
 
   void Get(const std::wstring& path, Handler handler);
-  void Post(const std::wstring& path, const std::string& jsonBody, Handler handler);
+  // receiveTimeoutMs 为 0 时使用默认接收超时；创建会话等可能耗时较长的请求可单独放宽。
+  void Post(const std::wstring& path, const std::string& jsonBody, Handler handler,
+            int receiveTimeoutMs = 0);
 
   // 停止工作线程（阻塞直到线程退出），应在窗口销毁后调用。
   void Shutdown();
@@ -62,6 +64,8 @@ class ApiClient {
     std::wstring baseUrl;
     std::wstring token;
     std::string body;
+    // 单请求接收超时（毫秒）；0 表示沿用会话默认值。
+    int receiveTimeoutMs = 0;
     uint64_t id = 0;
   };
 

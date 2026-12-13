@@ -36,26 +36,17 @@ void Metrics::OnQueueDepth(size_t depth) {
   queue_depth_ = depth;
 }
 
-void Metrics::OnVideoFrameSent(size_t bytes, bool keyframe) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  ++frames_in_window_;
-  ++total_frames_;
-  bytes_in_window_ += bytes;
-  total_bytes_ += bytes;
-  if (keyframe) ++total_keyframes_;
-}
-
-void Metrics::OnAudioPacket(size_t bytes) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  audio_bytes_in_window_ += bytes;
-  ++total_audio_packets_;
-}
-
-void Metrics::OnTransportStats(double fps, double encode_ms, int bitrate_kbps) {
+void Metrics::OnTransportStats(double fps, double encode_ms, int bitrate_kbps, int audio_kbps,
+                              uint64_t frames_sent, uint64_t bytes_sent, uint64_t keyframes) {
   std::lock_guard<std::mutex> lock(mutex_);
   transport_fps_ = fps;
   transport_encode_ms_ = encode_ms;
   if (bitrate_kbps > 0) transport_bitrate_kbps_ = bitrate_kbps;
+  transport_audio_kbps_ = audio_kbps > 0 ? audio_kbps : 0;
+  // 传输层的累计计数是唯一可信来源（UDP 在分片发送处计数，WebRTC 在编码回调处计数）
+  total_frames_ = frames_sent;
+  total_bytes_ = bytes_sent;
+  total_keyframes_ = keyframes;
 }
 
 void Metrics::OnRttMs(double rtt_ms) {
@@ -84,16 +75,13 @@ void Metrics::OnPeerStatsJson(const std::string& raw) {
 std::string Metrics::BuildStatsJson(int64_t now_ms) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  const int64_t elapsed_ms = std::max<int64_t>(1, now_ms - window_start_ms_);
-  const double seconds = static_cast<double>(elapsed_ms) / 1000.0;
-
-  const double fps = transport_fps_ > 0 ? transport_fps_ : static_cast<double>(frames_in_window_) / seconds;
-  double bitrate_kbps = static_cast<double>(bytes_in_window_) * 8.0 / 1000.0 / seconds;
+  const double fps = transport_fps_;
+  double bitrate_kbps = 0.0;
   if (transport_bitrate_kbps_ > 0) bitrate_kbps = static_cast<double>(transport_bitrate_kbps_);
   const double capture_ms = capture_samples_ > 0 ? capture_us_sum_ / static_cast<double>(capture_samples_) / 1000.0 : 0.0;
   const double encode_ms = transport_encode_ms_;
   const double queue_ms = queue_samples_ > 0 ? queue_us_sum_ / static_cast<double>(queue_samples_) / 1000.0 : 0.0;
-  const double audio_kbps = static_cast<double>(audio_bytes_in_window_) * 8.0 / 1000.0 / seconds;
+  const double audio_kbps = static_cast<double>(transport_audio_kbps_);
 
   json::Writer writer;
   writer.BeginObject()
@@ -119,9 +107,6 @@ std::string Metrics::BuildStatsJson(int64_t now_ms) {
 
   // 重置 1 秒窗口
   window_start_ms_ = now_ms;
-  frames_in_window_ = 0;
-  bytes_in_window_ = 0;
-  audio_bytes_in_window_ = 0;
   dropped_in_window_ = 0;
   capture_us_sum_ = 0;
   capture_samples_ = 0;

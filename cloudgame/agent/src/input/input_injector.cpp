@@ -114,7 +114,14 @@ bool InputInjector::InjectKey(const InputEvent& event) {
   const unsigned vk = event.code;
   if (vk == 0 || vk > 0xFF) return false;
 
-  const UINT scancode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+  // player 会把 Raw Input 的扫描码放进按键事件的 x（协议未占用该字段），优先采用：
+  // 这样非 US 布局、多媒体键也能按物理键位注入；x 非法时退回 MapVirtualKey。
+  UINT scancode = 0;
+  if (event.x > 0 && event.x <= 0xFF) {
+    scancode = static_cast<UINT>(event.x);
+  } else {
+    scancode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+  }
   if (scancode == 0) {
     CG_LOG_DEBUG("VK 0x%02X 无法映射扫描码，忽略", vk);
     return false;
@@ -130,7 +137,7 @@ bool InputInjector::InjectKey(const InputEvent& event) {
 
   if (!SendOne(&input)) return false;
   if (down) {
-    pressed_keys_.insert(vk);
+    pressed_keys_[vk] = scancode;
   } else {
     pressed_keys_.erase(vk);
   }
@@ -140,12 +147,14 @@ bool InputInjector::InjectKey(const InputEvent& event) {
 bool InputInjector::InjectMouseMove(const InputEvent& event) {
   INPUT input{};
   input.type = INPUT_MOUSE;
-  input.mi.dx = event.x;
-  input.mi.dy = event.y;
   if ((event.flags & kInputRelative) != 0) {
+    input.mi.dx = event.x;
+    input.mi.dy = event.y;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
   } else {
-    // 绝对坐标：0..65535 映射到整个虚拟桌面
+    // 绝对坐标：0..65535 映射到整个虚拟桌面；越界值钳位，避免异常输入把指针甩到屏幕外。
+    input.mi.dx = event.x < 0 ? 0 : (event.x > 65535 ? 65535 : event.x);
+    input.mi.dy = event.y < 0 ? 0 : (event.y > 65535 ? 65535 : event.y);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
   }
   return SendOne(&input);
@@ -209,14 +218,14 @@ void InputInjector::ReleaseAll() {
 }
 
 void InputInjector::ReleaseAllLocked() {
-  for (unsigned vk : pressed_keys_) {
-    const UINT scancode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-    if (scancode == 0) continue;
+  for (const auto& entry : pressed_keys_) {
+    // 用按下时实际注入的扫描码回放抬起，避免“注入用 player 扫描码、释放用本机 MapVirtualKey”
+    // 不一致导致非 US 布局下按键卡住。
     INPUT input{};
     input.type = INPUT_KEYBOARD;
-    input.ki.wScan = static_cast<WORD>(scancode);
+    input.ki.wScan = static_cast<WORD>(entry.second & 0xFF);
     input.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-    if (IsExtendedKey(vk)) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (IsExtendedKey(entry.first)) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
     SendInput(1, &input, sizeof(INPUT));
   }
   pressed_keys_.clear();

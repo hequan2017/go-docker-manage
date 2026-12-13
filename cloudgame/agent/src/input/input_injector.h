@@ -6,8 +6,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
-#include <set>
 
 #include "wire.h"
 
@@ -46,7 +46,7 @@ class InputInjector {
   std::atomic<uint64_t> failed_events_{0};
   mutable std::mutex mutex_;
   uint32_t last_seq_ = 0;                // 仅受 mutex_ 保护
-  std::set<unsigned> pressed_keys_;      // 已按下的 VK，用于防粘键
+  std::map<unsigned, unsigned> pressed_keys_;  // 已按下的 VK → 实际注入的扫描码（释放时原样回放）
   unsigned pressed_buttons_ = 0;         // bit0 左 bit1 右 bit2 中 bit3 X1 bit4 X2
 };
 

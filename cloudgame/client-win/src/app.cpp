@@ -19,6 +19,9 @@ constexpr int kTimerTick = 2;
 constexpr float kMinWidthDip = 1024.0f;
 constexpr float kMinHeightDip = 720.0f;
 constexpr size_t kMaxToasts = 4;
+// 创建会话要等节点分配虚拟机并在 guest 内拉起 agent（节点代理默认超时 5s + 拉起 15s），
+// 因此单独放宽接收超时，避免服务端已建好会话而客户端误报失败。
+constexpr int kCreateSessionTimeoutMs = 35000;
 
 struct UserInfo {
   std::wstring username;
@@ -30,6 +33,30 @@ struct UserInfo {
 
 bool HasPrefix(const std::string& text, const char* prefix) {
   return text.compare(0, std::strlen(prefix), prefix) == 0;
+}
+
+// 用户名规则与控制面一致：3-32 位字母、数字或下划线。
+bool IsValidUsername(const std::wstring& name) {
+  if (name.size() < 3 || name.size() > 32) return false;
+  for (wchar_t c : name) {
+    const bool ok = (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                    (c >= L'0' && c <= L'9') || c == L'_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// UTF-16 码点数量（代理对算一个），用于与控制面的“字符数”校验对齐。
+size_t RuneCount(const std::wstring& text) {
+  size_t count = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] >= 0xD800 && text[i] <= 0xDBFF && i + 1 < text.size() && text[i + 1] >= 0xDC00 &&
+        text[i + 1] <= 0xDFFF) {
+      ++i;
+    }
+    ++count;
+  }
+  return count;
 }
 
 long long ParseId(const std::wstring& text) {
@@ -369,6 +396,7 @@ void App::OnTimer(UINT_PTR id) {
 }
 
 void App::OnWheel(float xDip, float yDip, float delta) {
+  if (modal_ != ModalKind::None) return;  // 弹窗打开时禁止滚动背后的列表
   SyncModel();
   ui_.Layout(model_);
   if (ui_.Wheel(xDip, yDip, delta)) Invalidate();
@@ -535,7 +563,8 @@ void App::OnAction(const std::string& id) {
     registerMode_ = !registerMode_;
     loginError_.clear();
     loginInfo_.clear();
-    FocusEdit(registerMode_ ? "input:nick" : "input:user");
+    // 切到注册模式时焦点应落在账号（不是最后的昵称），避免用户以为可以立即输入昵称。
+    FocusEdit("input:user");
     Invalidate();
   } else if (id == "btn:tab:games") {
     tab_ = LobbyTab::Games;
@@ -662,13 +691,39 @@ void App::SubmitAuth() {
     Invalidate();
     return;
   }
-  if (password.size() < 4) {
-    loginError_ = L"密码至少 4 位";
+  // 规则与控制面保持一致：注册要求 3-32 位字母/数字/下划线 + 6-64 位密码；
+  // 登录只要求非空（老账号/管理员可能是历史密码），最终以服务端校验为准。
+  if (registerMode_) {
+    if (!IsValidUsername(user)) {
+      loginError_ = L"用户名需为 3-32 位字母、数字或下划线";
+      Invalidate();
+      return;
+    }
+    // 控制面按 UTF-8 字节数校验 6-64，这里用同样的口径，避免多字节密码到服务端才失败。
+    const size_t passwordBytes = ToUtf8(password).size();
+    if (passwordBytes < 6 || passwordBytes > 64) {
+      loginError_ = L"密码长度需在 6-64 之间";
+      Invalidate();
+      return;
+    }
+    const std::wstring nickname = TrimW(nickEdit_.text);
+    if (!nickname.empty() && RuneCount(nickname) > 32) {
+      loginError_ = L"昵称最长 32 个字符";
+      Invalidate();
+      return;
+    }
+  } else if (password.empty()) {
+    loginError_ = L"请输入密码";
     Invalidate();
     return;
   }
   api_.SetBase(config_.serverUrl);
   api_.SetToken(std::wstring());
+  // 重新登录时丢弃上一次持久化的令牌，避免登录失败后磁盘上仍留着已失效的 token。
+  if (!config_.token.empty()) {
+    config_.token.clear();
+    SaveConfig();
+  }
   // 开始新一轮认证：丢弃启动时自动登录等旧请求，避免旧 401 把刚登录的会话踢掉。
   NewGeneration();
   api_.ClearHandlers();
@@ -869,6 +924,12 @@ void App::DoLogout(const std::wstring& reason, bool expired) {
   modal_ = ModalKind::None;
   registerMode_ = false;
   modalBusy_ = false;
+  hoverId_.clear();
+  pressedId_.clear();
+  focusId_.clear();
+  toasts_.clear();
+  ui_.SetHover(std::string());
+  ui_.SetPressed(std::string());
   username_.clear();
   nickname_.clear();
   role_.clear();
@@ -1066,7 +1127,8 @@ void App::StartSession(long long gameId, const std::wstring& quality) {
   body.Set("gameId", json::Value::MakeNumber(static_cast<double>(gameId)));
   body.Set("quality", json::Value::MakeString(ToUtf8(q)));
 
-  api_.Post(L"/api/sessions", json::Stringify(body), [this, gen](const HttpResponse& resp) {
+  api_.Post(L"/api/sessions", json::Stringify(body),
+            [this, gen](const HttpResponse& resp) {
     if (gen != generation_) {
       inflightCreate_ = false;
       modalBusy_ = false;
@@ -1094,6 +1156,7 @@ void App::StartSession(long long gameId, const std::wstring& quality) {
       return;
     }
     const std::wstring sessionNo = ToWide(session->GetString("sessionNo"));
+    const long long sessionId = session->GetInt64("id", 0);
     const std::wstring wsUrl = ToWide(stream->GetString("wsUrl"));
     const std::wstring token = ToWide(stream->GetString("token"));
     const long long remaining = reply.data.GetInt64("remainingSeconds", 0);
@@ -1111,14 +1174,14 @@ void App::StartSession(long long gameId, const std::wstring& quality) {
       return;
     }
     std::wstring command;
-    if (LaunchPlayer(wsUrl, sessionNo, token, command)) {
+    if (LaunchPlayer(wsUrl, sessionNo, token, sessionId, command)) {
       std::wstring text = L"会话 " + sessionNo + L" 已创建，播放器已启动";
       if (remaining > 0) text += L"（剩余可用 " + FormatDurationW(remaining) + L"）";
       ShowToast(text, false);
     } else {
       ShowToast(L"会话 " + sessionNo + L" 已创建，请手动启动播放器", true);
     }
-  });
+  }, kCreateSessionTimeoutMs);
 }
 
 void App::StopSession(long long sessionId) {
@@ -1157,22 +1220,46 @@ void App::StopSession(long long sessionId) {
 }
 
 bool App::LaunchPlayer(const std::wstring& wsUrl, const std::wstring& sessionNo,
-                       const std::wstring& token, std::wstring& fullCommand) {
-  std::wstring exePath = TrimW(config_.playerPath);
+                       const std::wstring& token, long long sessionId,
+                       std::wstring& fullCommand) {
+  const std::wstring configured = TrimW(config_.playerPath);
+  std::wstring exePath = configured;
   if (exePath.empty()) exePath = JoinPath(GetExeDir(), L"cg-player.exe");
+  // 配置了 playerPath 但文件已被移走时回退到程序同目录，符合“先配置、再同目录”的查找顺序。
+  bool fellBack = false;
+  if (!configured.empty() && !FileExistsW(exePath)) {
+    const std::wstring fallback = JoinPath(GetExeDir(), L"cg-player.exe");
+    if (FileExistsW(fallback)) {
+      exePath = fallback;
+      fellBack = true;
+    }
+  }
 
-  const std::wstring args = L"--signaling " + QuoteArg(wsUrl) + L" --session " +
-                            QuoteArg(sessionNo) + L" --token " + QuoteArg(token);
+  std::wstring args = L"--signaling " + QuoteArg(wsUrl) + L" --session " +
+                      QuoteArg(sessionNo) + L" --token " + QuoteArg(token);
+  // 控制面按心跳计费，超过 90 秒无心跳会自动结算关闭会话；播放器要三个参数同时提供才启用心跳。
+  // 缺任意一项时整体不追加，让播放器按“未启用心跳”运行（日志会提示），避免半套参数直接启动失败。
+  const std::wstring controlBase = TrimW(config_.serverUrl);
+  const std::wstring userToken = api_.token();
+  if (sessionId > 0 && !controlBase.empty() && !userToken.empty() &&
+      (HasPrefixIW(controlBase, L"http://") || HasPrefixIW(controlBase, L"https://"))) {
+    args += L" --control " + QuoteArg(controlBase) + L" --control-token " + QuoteArg(userToken) +
+            L" --session-id " + std::to_wstring(sessionId);
+  }
   fullCommand = QuoteArg(exePath) + L" " + args;
 
   if (!FileExistsW(exePath)) {
-    const std::wstring message =
-        L"未找到播放器程序：\n" + exePath +
-        L"\n\n请把 cg-player.exe 放到本程序同目录（或在配置文件中设置 playerPath）：\n" +
-        config_.Path() + L"\n\n会话已创建，也可复制下面的命令行手动启动：\n\n" + fullCommand;
+    std::wstring message = L"未找到播放器程序：\n" + exePath;
+    if (!configured.empty()) {
+      message += L"\n\n配置的 playerPath：" + configured + L"（文件不存在，已尝试回退到程序同目录）";
+    }
+    message += L"\n\n请把 cg-player.exe 放到本程序同目录（或在配置文件中设置 playerPath）：\n" +
+               config_.Path() + L"\n\n会话已创建，也可复制下面的命令行手动启动：\n\n" + fullCommand +
+               L"\n\n注意：命令行含登录令牌与串流令牌，请勿截图或分享。";
     MessageBoxW(hwnd_, message.c_str(), L"未找到播放器", MB_OK | MB_ICONWARNING);
     return false;
   }
+  if (fellBack) ShowToast(L"配置的播放器路径不存在，已改用程序同目录的 cg-player.exe", true);
 
   std::vector<wchar_t> buffer(fullCommand.begin(), fullCommand.end());
   buffer.push_back(L'\0');
@@ -1189,7 +1276,8 @@ bool App::LaunchPlayer(const std::wstring& wsUrl, const std::wstring& sessionNo,
                      workDir.c_str(), &startup, &process);
   if (!started) {
     const std::wstring message = L"启动播放器失败：" + FormatWin32Error(GetLastError()) +
-                                 L"\n\n完整命令行：\n\n" + fullCommand;
+                                 L"\n\n完整命令行：\n\n" + fullCommand +
+                                 L"\n\n注意：命令行含登录令牌与串流令牌，请勿截图或分享。";
     MessageBoxW(hwnd_, message.c_str(), L"启动播放器失败", MB_OK | MB_ICONERROR);
     return false;
   }

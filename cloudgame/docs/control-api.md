@@ -1,6 +1,7 @@
 # 云游戏控制面 API（control :8090）
 
-所有响应统一 `{ "code": 0, "msg": "ok", "data": ... }`；错误时 code 非 0，HTTP 状态 400/401/403/404/409/502。
+所有响应统一 `{ "code": 0, "msg": "ok", "data": ... }`；错误时 code 非 0，HTTP 状态 400/401/403/404/409/500/502。
+未注册的路径或方法也返回同样的 JSON 结构（HTTP 404 / code 40400），不会出现 text/plain 错误页。
 鉴权：`Authorization: Bearer <JWT>`；JWT claims：`uid`、`username`、`role`（user/admin）、`exp`。
 金额单位一律**分**（int64）。
 
@@ -28,7 +29,7 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | /api/sessions | `{gameId,quality}` → 创建会话，返回播放令牌 |
+| POST | /api/sessions | `{gameId,quality,region}` → 创建会话，返回播放令牌（region 可选，优先调度到该区域） |
 | GET | /api/sessions?status=&limit= | 我的会话 |
 | GET | /api/sessions/{id} | 详情 |
 | POST | /api/sessions/{id}/heartbeat | `{rttMs,fps,bitrateKbps,packetLoss}`，客户端每 10s 调 |
@@ -49,10 +50,20 @@
 
 ### 计费与状态
 
-- 创建时校验余额 ≥ 30 分钟费用（预授权），不扣款；
-- 心跳按“已过整分钟数”逐分钟扣款，写钱包流水；余额不足 → `status=arrears`、`shouldStop=true`；
-- 停止时按 `ceil(usedSeconds/60)` 结算，补扣差额；
-- `lastHeartbeatAt` 超过 90 秒，后台协程自动结算并置 `closed`；
+- 创建时校验“该用户未结算会话的预授权总额 + 本次预授权 ≤ 余额”，**不冻结、不扣款**；不足返回 409/40901。
+  单用户未结算会话数超过 `MaxSessionsPerUser`（默认 2）返回 409/40900；无可用节点返回 409/40902。
+- 心跳按 `ceil(usedSeconds/60)` 计算应计分钟，只对新增分钟扣费并写 `consume` 流水；
+  一次补扣多分钟时流水备注写明区间（如“第 1-3 分钟扣费”）。
+- 滚动预授权：30 分钟窗口用尽且余额仍够再买一个窗口时自动延长（`prepaidCents` 累加），
+  否则 `remainingSeconds=0`、`shouldStop=true`，客户端应主动 stop。
+- 余额不足无法扣满时置 `arrears`、`shouldStop=true`，并**立即按停止流程结算关闭**：
+  终态为 `closed`，原因写入 `lastError`，同时释放节点并发，不允许欠费长跑。
+- 停止按 `ceil(usedSeconds/60) × 单价` 结算并补扣差额；已终态会话重复 stop/kill 幂等，
+  直接返回当前会话，不会重复扣费或重复释放并发。
+- 会话创建后不足 1 秒（`usedSeconds=0`）就停止时不产生扣费；1-59 秒按 1 分钟计。
+- `NodeAgent.Enabled=true` 且节点配置了 `agentUrl` 时，创建可能先进入 `creating`
+  （等虚拟机分配）：此状态心跳只刷新质量指标、`billedCents=0`，虚拟机就绪后才转 `running` 并开始计费。
+- `lastHeartbeatAt` 超过 90 秒，后台协程自动结算并置 `closed`（原因“心跳超时自动结算”）。
 - 状态机：`creating → running → closing → closed`，异常为 `failed`，欠费为 `arrears`。
 
 `session`：`{id,sessionNo,userId,gameId,gameName,nodeId,nodeName,status,quality,pricePerMinuteCents,
@@ -63,7 +74,7 @@ prepaidCents,billedCents,usedSeconds,startedAt,endedAt,lastHeartbeatAt,lastError
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | /api/wallet | 余额 + 流水（最近 50 条） |
-| POST | /api/wallet/recharge | `{amountCents}`，演示充值 |
+| POST | /api/wallet/recharge | `{amountCents}`，演示充值；单次 1–1000000 分，`Wallet.DemoRecharge=false` 时 403 |
 
 ## 5. 管理后台（role=admin）
 
@@ -75,6 +86,7 @@ prepaidCents,billedCents,usedSeconds,startedAt,endedAt,lastHeartbeatAt,lastError
 | GET/POST | /api/admin/nodes | 列表/新建 |
 | PUT/DELETE | /api/admin/nodes/{id} | 更新/删除 |
 | POST | /api/admin/nodes/{id}/health | 探测节点（TCP 连接 host:port） |
+| GET | /api/admin/nodes/{id}/pool | 代理节点虚拟机池（`/api/pool`+`/api/vms`，未配置 agentUrl 或上游失败 502） |
 | GET | /api/admin/sessions?status= | 全部会话 |
 | POST | /api/admin/sessions/{id}/kill | 强制结束 |
 | GET | /api/admin/sessions/{id}/agent-command | 返回启动 agent 的命令行（含令牌） |
@@ -83,7 +95,14 @@ prepaidCents,billedCents,usedSeconds,startedAt,endedAt,lastHeartbeatAt,lastError
 | POST | /api/admin/users/{id}/wallet | `{amountCents,remark}` 调账 |
 | GET | /api/admin/orders?limit= | 计费流水（会话扣费） |
 
-`node`：`{id,name,region,host,agentPort,status,capacity,activeSessions,gpuModel,gpuCount,lastHeartbeatAt}`。
+`node`：`{id,name,region,host,agentPort,status,capacity,activeSessions,gpuModel,gpuCount,lastHeartbeatAt}`，
+另返回 `agentKey`、`agentUrl`、`reportedActiveSessions`（node-agent 心跳上报值，仅对账展示，不参与调度）。
+
+- 删除节点：仍有进行中会话（或 `activeSessions>0`）返回 409；仍有 pending/running 部署任务也返回 409，
+  避免留下永远无人领取的幽灵任务。
+- 删除游戏：仍有进行中会话返回 409；删除镜像：被子镜像引用或有未完成部署任务返回 409。
+- 列表 `limit` 缺省与上限：我的会话 20/100，管理端会话 50/200，订单 50/200，部署任务 50/200；
+  非法值回落默认值，超过上限按上限截断。
 
 ## 6. 与 signaling 的集成
 

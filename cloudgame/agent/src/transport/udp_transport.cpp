@@ -36,7 +36,9 @@ struct UdpTransport::Impl {
   int64_t window_start_ms = 0;
   uint64_t window_frames = 0;
   uint64_t window_bytes = 0;
+  uint64_t window_audio_bytes = 0;
   uint64_t total_bytes = 0;
+  uint64_t total_frames = 0;
   uint64_t total_keyframes = 0;
   double window_encode_us = 0;
   uint64_t window_encode_samples = 0;
@@ -142,6 +144,7 @@ bool UdpTransport::PushFrame(const CapturedFrame& frame, std::string* err) {
   {
     std::lock_guard<std::mutex> stats_lock(im.stats_mutex);
     ++im.window_frames;
+    ++im.total_frames;
     im.window_encode_us += static_cast<double>(elapsed_us);
     ++im.window_encode_samples;
   }
@@ -172,8 +175,8 @@ void UdpTransport::PushAudio(const int16_t* pcm, int frames) {
                                               packet.size(), 0);
       if (sent > 0) {
         std::lock_guard<std::mutex> stats_lock(im.stats_mutex);
-        im.window_bytes += packet.size();
-        im.total_bytes += packet.size();
+        // 音频单独计数：stats.bitrateKbps 只表示视频码率，audioKbps 表示已编码音频码率
+        im.window_audio_bytes += packet.size();
       }
     } else if (!err.empty()) {
       CG_LOG_WARN("Opus 编码失败: %s", err.c_str());
@@ -219,11 +222,15 @@ TransportStats UdpTransport::stats() const {
   out.encode_ms = im.window_encode_samples > 0 ? im.window_encode_us / static_cast<double>(im.window_encode_samples) / 1000.0 : 0.0;
   out.bitrate_kbps =
       static_cast<int>(static_cast<double>(im.window_bytes) * 8.0 / 1000.0 / (static_cast<double>(elapsed_ms) / 1000.0));
+  out.audio_kbps =
+      static_cast<int>(static_cast<double>(im.window_audio_bytes) * 8.0 / 1000.0 / (static_cast<double>(elapsed_ms) / 1000.0));
+  out.frames_sent = im.total_frames;
   out.bytes_sent = im.total_bytes;
   out.keyframes = im.total_keyframes;
   im.window_start_ms = now_ms;
   im.window_frames = 0;
   im.window_bytes = 0;
+  im.window_audio_bytes = 0;
   im.window_encode_us = 0;
   im.window_encode_samples = 0;
   return out;

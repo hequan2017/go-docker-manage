@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/logx"
@@ -130,6 +131,9 @@ func (c *Config) Normalize() error {
 		c.Name = "cloudgame-node-agent"
 	}
 	c.ListenOn = firstNonEmpty(c.ListenOn, "127.0.0.1:8091")
+	if err := validateListenOn(c.ListenOn); err != nil {
+		return err
+	}
 	c.NodeID = firstNonEmpty(c.NodeID, "node-1")
 	c.NodeName = firstNonEmpty(c.NodeName, c.NodeID)
 
@@ -448,4 +452,21 @@ func isLoopbackListen(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// validateListenOn 校验监听地址必须是 host:port 且端口合法。
+// 提前失败好于 ListenAndServe 时才报 "missing port in address"。
+func validateListenOn(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("配置项 ListenOn 必须是 host:port 形式（例如 0.0.0.0:8091），当前为 %q", addr)
+	}
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return fmt.Errorf("配置项 ListenOn 端口必须在 1-65535 之间，当前为 %q", addr)
+	}
+	if strings.ContainsAny(host, " \t\r\n") {
+		return fmt.Errorf("配置项 ListenOn 主机非法，当前为 %q", addr)
+	}
+	return nil
 }

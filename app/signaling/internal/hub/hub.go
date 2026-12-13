@@ -173,6 +173,10 @@ func (r *Room) peerOf(c *Client) *Client {
 type Hub struct {
 	mu    sync.RWMutex
 	rooms map[string]*Room
+	// closing 标记已进入退出流程：此后的 Register 一律拒绝，避免退出过程中再建房间。
+	closing bool
+	// activeConns 已入房且写协程仍在运行的连接数，用于优雅退出时等待关闭帧发出。
+	activeConns int
 }
 
 // New 创建空 Hub。
@@ -190,12 +194,18 @@ type RegisterResult struct {
 	PeerCount int
 	// Kicked 被新连接顶掉的同角色旧连接，可能为 nil。
 	Kicked *Client
+	// Rejected 为 true 表示服务正在退出，连接未被接收入房。
+	Rejected bool
 }
 
 // Register 把连接加入房间，并用 build 生成 greeting 下发。
 // 同角色已有连接时踢掉旧连接（新连接优先），并给对端广播 peer-joined。
 func (h *Hub) Register(c *Client, build GreetingBuilder) RegisterResult {
 	h.mu.Lock()
+	if h.closing {
+		h.mu.Unlock()
+		return RegisterResult{Rejected: true}
+	}
 	room, ok := h.rooms[c.SessionID]
 	if !ok {
 		room = &Room{ID: c.SessionID, byRole: make(map[string]*Client, 2)}
@@ -204,6 +214,7 @@ func (h *Hub) Register(c *Client, build GreetingBuilder) RegisterResult {
 
 	old := room.byRole[c.Role]
 	room.byRole[c.Role] = c
+	h.activeConns++
 	peer := room.peerOf(c)
 	count := len(room.byRole)
 	if build != nil {
@@ -279,9 +290,38 @@ func (h *Hub) Stats() (rooms int, clients int) {
 	return rooms, clients
 }
 
+// ConnFinished 标记一个连接的写协程已结束，与 Register 中的 activeConns 计数配对。
+// 由 handler 的写协程在退出时调用；重复调用不会把计数减成负数。
+func (h *Hub) ConnFinished() {
+	h.mu.Lock()
+	if h.activeConns > 0 {
+		h.activeConns--
+	}
+	h.mu.Unlock()
+}
+
+// WaitDrained 等待所有已入房连接的写协程退出。
+// 返回 false 表示超时（仍有慢客户端阻塞在写上），调用方可直接退出进程。
+func (h *Hub) WaitDrained(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		h.mu.RLock()
+		n := h.activeConns
+		h.mu.RUnlock()
+		if n == 0 {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // Shutdown 关闭全部连接，用于服务优雅退出。
 func (h *Hub) Shutdown(reason string) {
 	h.mu.Lock()
+	h.closing = true
 	clients := make([]*Client, 0, len(h.rooms)*2)
 	for _, room := range h.rooms {
 		for _, c := range room.byRole {

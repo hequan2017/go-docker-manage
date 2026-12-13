@@ -72,9 +72,9 @@ CLT 没有随附 SwiftUI 的宏插件（SwiftUIMacros），使用 ` @State ` 会
 
 | UserDefaults key | 说明 |
 |---|---|
-| `cg.serverURL` | 控制面地址，默认 `http://127.0.0.1:8090`，登录页可编辑 |
+| `cg.serverURL` | 控制面地址，默认 `http://127.0.0.1:8090`，登录页可编辑；读写时统一规范化（补协议/末尾斜杠） |
 | `cg.token` | 控制面 JWT；启动时若存在会自动 GET /api/me 恢复登录态 |
-| `cg.quality` | 画质档位，默认 `1080p60`，可选 `720p60 / 1080p60 / 2K60 / 2K144 / 4K144` |
+| `cg.quality` | 画质档位，默认 `1080p60`，可选 `720p60 / 1080p60 / 2K60 / 2K144 / 4K60 / 4K144`；历史非法值回落到 `1080p60` |
 
 服务器地址支持省略 `http://`（会自动补全），也支持反向代理路径前缀（会在末尾补 `/`）。
 客户端按控制面契约使用 `Authorization: Bearer <token>`，金额一律按“分”展示。
@@ -84,10 +84,10 @@ CLT 没有随附 SwiftUI 的宏插件（SwiftUIMacros），使用 ` @State ` 会
 | 方法 | 路径 | 客户端用途 |
 |---|---|---|
 | POST | `/api/auth/login` | 登录，保存 token 与 user |
-| POST | `/api/auth/register` | 注册；成功后自动再登录一次，规避响应形状差异 |
+| POST | `/api/auth/register` | 注册；响应带 token 时直接使用，形状不同则回退登录一次 |
 | GET | `/api/me` | 恢复登录态、刷新余额 |
 | GET | `/api/games` | 游戏库（服务端只返回上架游戏） |
-| GET | `/api/sessions?status=running&limit=20` | 我的会话 |
+| GET | `/api/sessions?status=...&limit=20` | 我的会话（running / creating / arrears 各查一次后合并） |
 | POST | `/api/sessions` | `{gameId,quality}` → session + stream + remainingSeconds |
 | POST | `/api/sessions/{id}/heartbeat` | 每 10 秒，带 rttMs/fps/bitrateKbps/packetLoss |
 | POST | `/api/sessions/{id}/stop` | 结束会话（窗口“结束会话”/关闭确认/退出登录） |
@@ -96,22 +96,28 @@ CLT 没有随附 SwiftUI 的宏插件（SwiftUIMacros），使用 ` @State ` 会
 创建成功后拼播放地址：
 
 ```
-<server>/player/?ws=<stream.wsUrl>&token=<stream.token>&session=<session.id>
+<server>/player/?ws=<stream.wsUrl>&token=<stream.token>&session=<session.sessionNo>
 ```
+
+`session` 必须与播放令牌 payload 的 `sid` 一致：控制面签发的是 **sessionNo**（如 `CG202612130001`），
+不是数据库自增 id；传错会被 signaling 以 `4004/session_mismatch` 拒绝，页面无法出画面。
+代码里优先用 `session.sessionNo`，缺失时才回退 `session.id`。
 
 播放页路径与 `WebPlayer.Dir` 对应；如果控制面改了静态目录，需要同步这里。
 
 ## 4. 播放窗口与心跳
 
-- 每个会话弹出一个独立 `NSWindow`（1280×800，可全屏），窗口内顶部显示 FPS/码率/RTT/丢包/可用时长。
+- 每个会话弹出一个独立 `NSWindow`（1280×800，可全屏），窗口内顶部显示 FPS/码率/RTT/丢包/可用时长；
+  播放页加载失败、信令鉴权失败等错误会以红色提示条显示在窗口顶部（不再只有状态点变色）。
 - 点窗口关闭按钮会弹确认框；确认后先发 stop，再关窗；取消则继续游戏。
 - 窗口内“结束会话”按钮同样走 `stopActiveSession`，成功后关闭窗口并刷新余额/会话列表。
 - 心跳任务每 10 秒调用一次 heartbeat：
   - 统计来自 WKWebView 的 JS 桥 `window.webkit.messageHandlers.cgStats`（web-player 每秒推送）；
   - `shouldStop=true`（欠费/超时）时自动 stop 并关闭窗口；
-  - 连续 3 次失败只在界面提示，不打断播放；401 时清理登录态。
+  - 连续 3 次失败只在界面提示，不打断播放；401 时清理登录态；
+  - 服务端返回会话已结束（业务码 `40903`/40400）时本地直接关窗收尾，不再刷无效心跳。
 - 事件桥 `cgEvent`：`first-frame` / `peer-joined` / `peer-left` / `closed` / `bye` / `error`，
-  用于窗口状态文案。
+  用于窗口状态文案；其中 `bye` 表示 agent 主动结束会话，客户端会立即 stop 并关窗，避免继续计费。
 
 ## 5. 联调顺序
 
@@ -122,19 +128,26 @@ CLT 没有随附 SwiftUI 的宏插件（SwiftUIMacros），使用 ` @State ` 会
 5. 点“开始游戏”→ 控制面创建会话并在后台用 `agent-command` 在 Windows 节点拉起 agent。
 6. 播放窗口加载 `<server>/player/?ws=...`：页面连 signaling，agent 发 offer，出画面后顶部 FPS 有值。
 7. 观察控制面日志：每 10 秒应有一次 heartbeat；关闭窗口后会话应为 `closed` 且完成结算。
-8. “继续”已有会话会走 ticket 重新签发令牌，用于关掉播放窗口后再次进入。
+8. “继续”已有会话会走 ticket 重新签发令牌，用于关掉播放窗口后再次进入；
+   仅 `running`/`arrears` 可继续（`creating`/`closing` 会被控制面拒绝，按钮已禁用）。
 
 ## 6. 已知限制与 TODO
 
-- 直接按 Cmd+Q 退出 App 时不会同步 stop，会话依赖控制面 90 秒心跳超时自动结算；
-  后续可在 `applicationShouldTerminate` 里做同步/异步收尾。
+- Cmd+Q 退出时会在 `applicationShouldTerminate` 里先 stop 当前会话，最多等待 3 秒；
+  超时（网络异常）则交给控制面 90 秒心跳超时兜底，避免退出被 URLSession 卡住。
 - 播放中令牌过期（WS 4001/4004）只在页面内报错，客户端不会自动 ticket 重签；需关闭窗口后点“继续”。
+  web-player 会在连续 3 次握手失败后提示“播放令牌可能已过期”，但仍保留重试按钮。
 - 管理员账号目前只能看游戏库，管理后台不在此客户端范围内。
 - 画质档位必须与控制面校验保持一致；新增档位需同时改 `AppState.qualityOptions` 与 web-player README。
 - 用 `swift run` 直接跑时没有 App Bundle，http 域名可能被 ATS 拦截（IP/localhost 一般可用）；
   分发或连非本机域名时请用 `scripts/build-app.sh` 打包后的 .app（已放行 ATS）。
 - 不做本地日志落盘与崩溃上报，错误显示在界面和 stderr。
 - 没有单元测试（按项目约定）；验证以 `swift build --build-system native` 为准。
+
+## 8. 复检记录
+
+登录/注册、会话列表/继续、心跳、ticket、错误提示、WKWebView 播放页与 UserDefaults 的复检结论、
+修复点与验证命令见 [docs/audit/client-mac.md](../docs/audit/client-mac.md)。
 
 ## 7. 风险
 

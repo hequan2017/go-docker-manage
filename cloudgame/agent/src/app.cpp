@@ -292,7 +292,7 @@ void App::HandleReady(const json::Value& message) {
   if (!peer_present) return;
   CG_LOG_INFO("ready 时对端已在房间（peerCount=%lld，transport=%s），主动进入会话",
               static_cast<long long>(peer_count), TransportModeName(config_.transport));
-  OnPeerAvailable("ready", false);
+  OnPeerAvailable("ready", false, false);
 }
 
 void App::StartTransport(const std::vector<IceServerConfig>& ice_servers) {
@@ -367,6 +367,9 @@ void App::SendStreamInfo() {
       .Key("bitrateKbps").Int(descriptor.bitrate_kbps)
       .Key("gop").Int(descriptor.fps * 2)
       .Key("transport").Str(TransportModeName(config_.transport))
+      // host：本端到信令的出口 IPv4。UDP 回退模式播放端据此往哪里发 client-ready/收流；
+      // player 会优先用 stream-info.host，缺失时才回落到信令地址（多网卡下会选错）。
+      .Key("host").Str(ws_.local_ip())
       .Key("udpPort").Int(udp_port)
       .Key("zeroCopy").Bool(zero_copy)
       .Key("encoder").Str("h264_nvenc")
@@ -403,7 +406,7 @@ void App::HandleClientReady(const json::Value& message) {
 
   if (config_.transport != TransportMode::kUdp) {
     // WebRTC 模式下 player 正常不会发 client-ready；按“对端已就绪”幂等处理即可。
-    OnPeerAvailable("client-ready", false);
+    OnPeerAvailable("client-ready", false, false);
     return;
   }
   if (!peer_address_ready_) {
@@ -414,7 +417,7 @@ void App::HandleClientReady(const json::Value& message) {
     CG_LOG_WARN("client-ready 早于 ready（传输尚未创建），已记录地址，ready 后自动启动媒体");
     return;
   }
-  OnPeerAvailable("client-ready", false);
+  OnPeerAvailable("client-ready", false, false);
 }
 
 void App::HandlePeerJoined(const json::Value& message) {
@@ -425,7 +428,7 @@ void App::HandlePeerJoined(const json::Value& message) {
     CG_LOG_WARN("对端已加入，但传输尚未就绪（等待 ready 消息里的 ICE 配置）；ready 后补做");
     return;
   }
-  OnPeerAvailable("peer-joined", true);
+  OnPeerAvailable("peer-joined", true, true);
 }
 
 void App::HandlePeerLeft() {
@@ -451,10 +454,11 @@ void App::HandlePeerLeft() {
   }
 }
 
-void App::OnPeerAvailable(const std::string& trigger, bool resend_stream_info) {
-  CG_LOG_INFO("进入会话（触发: %s，transport=%s）", trigger.c_str(), TransportModeName(config_.transport));
-  // 从“无对端”进入会话时清掉上一轮的等待标记；重复的 peer-joined 不打断进行中的协商。
-  if (!peer_session_active_.exchange(true)) {
+void App::OnPeerAvailable(const char* trigger, bool resend_stream_info, bool peer_rejoined) {
+  CG_LOG_INFO("进入会话（触发: %s，transport=%s）", trigger, TransportModeName(config_.transport));
+  // 从“无对端”进入会话时清掉上一轮的等待标记；同一对端的重复事件不打断进行中的协商。
+  const bool was_active = peer_session_active_.exchange(true);
+  if (!was_active) {
     remote_answer_seen_.store(false);
     offer_wait_since_ms_.store(0);
     last_handshake_warn_ms_.store(0);
@@ -462,7 +466,16 @@ void App::OnPeerAvailable(const std::string& trigger, bool resend_stream_info) {
   if (resend_stream_info) SendStreamInfo();
 
   if (config_.transport == TransportMode::kWebRtc) {
-    if (transport_) transport_->OnPeerJoined();
+    if (transport_) {
+      // 收到 peer-joined 说明**新连接**注册了。若上一轮会话还活着，说明同角色旧连接被顶替
+      // 而 hub 不会给对端补 peer-left（hub.Unregister 身份不匹配直接返回），旧 PC 要等 ICE
+      // 超时才失败（约 30s 黑屏）。这里主动关掉旧 PC，让下面的 OnPeerJoined 重建并发新 offer。
+      if (was_active && peer_rejoined) {
+        CG_LOG_WARN("对端重新入房（未收到 peer-left）：重建 PeerConnection 重新协商");
+        transport_->OnPeerLeft();
+      }
+      transport_->OnPeerJoined();
+    }
     // 等待起点由 on_local_offer 设置（transport 若已有进行中的 offer 则不会重复发）。
     // Run 循环据 offer_wait_since_ms_ 在 10s 后告警，避免静默互等。
     StartMedia();
@@ -687,9 +700,9 @@ void App::AudioLoop() {
     std::string pump_error;
     const bool got = audio_.Pump(
         50,
+        // 只把 PCM 交给传输层；音频码率由 TransportStats.audio_kbps 上报（PCM 字节数不是码率）
         [this](const int16_t* pcm, int frames) {
           if (transport_) transport_->PushAudio(pcm, frames);
-          metrics_.OnAudioPacket(static_cast<size_t>(frames) * 2 * sizeof(int16_t));
         },
         &pump_error);
     (void)got;
@@ -733,7 +746,8 @@ void App::StatsLoop() {
 
     if (transport_) {
       const TransportStats stats = transport_->stats();
-      metrics_.OnTransportStats(stats.fps, stats.encode_ms, stats.bitrate_kbps);
+      metrics_.OnTransportStats(stats.fps, stats.encode_ms, stats.bitrate_kbps, stats.audio_kbps,
+                                stats.frames_sent, stats.bytes_sent, stats.keyframes);
     }
     const std::string stats_json = metrics_.BuildStatsJson(now);
     if (!stats_json.empty()) SendJson(stats_json);

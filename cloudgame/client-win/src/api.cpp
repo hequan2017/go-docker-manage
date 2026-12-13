@@ -128,7 +128,28 @@ std::string DescribeWinHttpError(DWORD code) {
       hint = L"与服务器的连接被中断";
       break;
     case ERROR_WINHTTP_SECURE_FAILURE:
+    case ERROR_WINHTTP_SECURE_CERT_CN_INVALID:
+    case ERROR_WINHTTP_SECURE_CERT_DATE_INVALID:
+    case ERROR_WINHTTP_SECURE_INVALID_CA:
       hint = L"HTTPS 证书校验失败（自签名证书请改用 http 或安装证书）";
+      break;
+    case ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED:
+      hint = L"服务器要求客户端证书，当前客户端未配置";
+      break;
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
+      hint = L"服务器返回了无法识别的响应（请确认地址指向控制面而不是其他服务）";
+      break;
+    case ERROR_WINHTTP_REDIRECT_FAILED:
+      hint = L"服务器重定向失败（请直接填写最终地址）";
+      break;
+    case ERROR_WINHTTP_RESEND_REQUEST:
+      hint = L"请求被服务器要求重发，已超过重试次数";
+      break;
+    case ERROR_WINHTTP_HEADER_NOT_FOUND:
+      hint = L"响应缺少必要的 HTTP 头";
+      break;
+    case ERROR_WINHTTP_AUTO_PROXY_SERVICE_ERROR:
+      hint = L"读取系统代理设置失败（可在系统设置中关闭代理后重试）";
       break;
     case ERROR_WINHTTP_OPERATION_CANCELLED:
       hint = L"请求已被取消";
@@ -214,11 +235,13 @@ void ApiClient::Get(const std::wstring& path, Handler handler) {
   Submit(std::move(job), std::move(handler));
 }
 
-void ApiClient::Post(const std::wstring& path, const std::string& jsonBody, Handler handler) {
+void ApiClient::Post(const std::wstring& path, const std::string& jsonBody, Handler handler,
+                     int receiveTimeoutMs) {
   Job job;
   job.method = L"POST";
   job.path = path;
   job.body = jsonBody;
+  job.receiveTimeoutMs = receiveTimeoutMs;
   {
     std::lock_guard<std::mutex> lock(metaMutex_);
     job.baseUrl = base_;
@@ -339,6 +362,13 @@ HttpResponse ApiClient::DoRequest(HINTERNET session, const Job& job) {
     result.error = ErrorText(L"服务器地址无效（应形如 http://127.0.0.1:8090）");
     return result;
   }
+
+  // 部分接口（如创建会话要等节点分配/拉起 agent）可能超过默认 10 秒接收超时，
+  // 按请求放宽；会话由单个工作线程独占，但同一线程的后续请求必须复位为默认值，
+  // 否则一次 35 秒的创建请求会让后续列表请求也等 35 秒。
+  WinHttpSetTimeouts(session, kResolveTimeoutMs, kConnectTimeoutMs, kSendTimeoutMs,
+                     job.receiveTimeoutMs > 0 ? static_cast<int>(job.receiveTimeoutMs)
+                                              : static_cast<int>(kReceiveTimeoutMs));
 
   HINTERNET connection = WinHttpConnect(session, base.host.c_str(), base.port, 0);
   if (!connection) {

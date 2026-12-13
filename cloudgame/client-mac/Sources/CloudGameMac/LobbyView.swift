@@ -260,7 +260,8 @@ private struct SessionRow: View {
             Button("继续") {
                 Task { await app.resumeSession(session) }
             }
-            .disabled(!session.isRunning || app.isBusy || app.player != nil)
+            // ticket 只对 running/arrears 生效，creating/closing 点了必然报错。
+            .disabled(!session.canResume || app.isBusy || app.player != nil)
             Button("结束") {
                 Task { await app.stopSession(session) }
             }

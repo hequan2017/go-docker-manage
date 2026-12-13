@@ -173,32 +173,27 @@ func (s *Server) handleAdminCreateDeployTask(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	var node store.Node
-	if err := s.db.First(&node, *p.NodeID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeNotFound, "节点不存在")
-			return
-		}
-		respondError(w, err)
-		return
-	}
-	var img store.Image
-	if err := s.db.First(&img, *p.ImageID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeNotFound, "镜像不存在")
-			return
-		}
-		respondError(w, err)
-		return
-	}
-	if err := validateDeployTarget(&node, &img, action); err != nil {
-		respondError(w, err)
-		return
-	}
-
 	var task store.DeployTask
 	err := s.db.Transaction(func(tx *gorm.DB) error {
-		// 事务内先查未完成任务再插入：控制面 SQLite 单写连接，检查与写入不会被并发穿透。
+		// 节点/镜像读取、可执行性校验、未完成任务检查与插入都放在同一事务：
+		// 避免校验与写入之间节点/镜像被删除，或并发下发出两个未完成任务。
+		var node store.Node
+		if err := tx.First(&node, *p.NodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound("节点不存在")
+			}
+			return err
+		}
+		var img store.Image
+		if err := tx.First(&img, *p.ImageID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound("镜像不存在")
+			}
+			return err
+		}
+		if err := validateDeployTarget(&node, &img, action); err != nil {
+			return err
+		}
 		var unfinished int64
 		if err := tx.Model(&store.DeployTask{}).
 			Where("node_id = ? AND status IN ?", node.ID, []string{store.DeployPending, store.DeployRunning}).
@@ -258,30 +253,26 @@ func (s *Server) handleAdminRetryDeployTask(w http.ResponseWriter, r *http.Reque
 		writeErr(w, CodeConflict, fmt.Sprintf("只有 failed 状态的任务可以重试，当前为 %s", task.Status))
 		return
 	}
-	var node store.Node
-	if err := s.db.First(&node, task.NodeID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeNotFound, "任务对应的节点不存在，无法重试")
-			return
-		}
-		respondError(w, err)
-		return
-	}
-	var img store.Image
-	if err := s.db.First(&img, task.ImageID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			writeErr(w, CodeConflict, "任务对应的镜像已不存在，无法重试")
-			return
-		}
-		respondError(w, err)
-		return
-	}
-	if err := validateDeployTarget(&node, &img, task.Action); err != nil {
-		respondError(w, err)
-		return
-	}
-
 	err = s.db.Transaction(func(tx *gorm.DB) error {
+		// 节点/镜像读取与可执行性校验放进事务：避免重试期间节点被删除或镜像被删，
+		// 也让“检查未完成任务 + 置 pending”成为原子操作。
+		var node store.Node
+		if err := tx.First(&node, task.NodeID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound("任务对应的节点不存在，无法重试")
+			}
+			return err
+		}
+		var img store.Image
+		if err := tx.First(&img, task.ImageID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errConflict("任务对应的镜像已不存在，无法重试")
+			}
+			return err
+		}
+		if err := validateDeployTarget(&node, &img, task.Action); err != nil {
+			return err
+		}
 		// 重试同样占用该节点的“未完成任务”名额，先确认节点上没有其他 pending / running 任务。
 		var others int64
 		if err := tx.Model(&store.DeployTask{}).

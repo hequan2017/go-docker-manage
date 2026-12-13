@@ -46,10 +46,17 @@ cmake --build build-client --config Release
 启动成功后客户端执行的命令行：
 
 ```
-"<目录>\cg-player.exe" --signaling <wsUrl> --session <sessionNo> --token <token>
+"<目录>\cg-player.exe" --signaling <wsUrl> --session <sessionNo> --token <token> ^
+  --control <控制面地址> --control-token <登录 JWT> --session-id <会话数字 id>
 ```
 
+注意两个容易混淆的参数：`--session` 是服务端返回的 `sessionNo`（信令令牌里的 sid），
+`--session-id` 是会话表主键（数字）；`--token` 是串流令牌，`--control-token` 是控制面登录 JWT。
+控制面按心跳计费，缺任意一个心跳参数播放器就不会启用心跳，会话会在 90 秒无心跳后被自动结算，
+因此启动器会同时透传三项。
+
 查找播放器的顺序：`config.json` 的 `playerPath` → 本程序同目录的 `cg-player.exe`。
+配置了 `playerPath` 但文件已被移走时会回退到同目录并在界面提示。
 找不到或启动失败时会弹出 MessageBox，**并显示完整命令行**，可手动复制执行；会话本身已在服务端创建。
 
 ## 配置文件
@@ -68,7 +75,7 @@ cmake --build build-client --config Release
 
 | 字段 | 说明 |
 |---|---|
-| `serverUrl` | 控制面地址，登录页可改；自动补 `http://`、去尾部斜杠 |
+| `serverUrl` | 控制面地址，登录页可改；自动补 `http://`、协议小写化、去尾部斜杠 |
 | `token` | 登录成功写入，退出登录清空；启动时用于自动恢复登录 |
 | `lastUsername` | 回填账号输入框 |
 | `playerPath` | 可选，`cg-player.exe` 完整路径 |
@@ -80,6 +87,8 @@ cmake --build build-client --config Release
 
 - **登录页**：居中卡片，服务器地址 / 账号 / 密码（注册模式多一个昵称），登录与注册切换。
   错误提示在卡片内显示，网络异常同时出现在右下角 toast。
+  登录只校验密码非空（历史账号密码长度可能不足 6 位）；注册按控制面规则本地预校验：
+  用户名 3-32 位字母/数字/下划线、密码 6-64 位、昵称最多 32 个字符。
 - **大厅顶部栏**：品牌、游戏库 / 我的会话切换、昵称（管理员带标记）、余额、刷新、退出登录。
 - **游戏库**：分类筛选 chip + 3 列卡片网格；卡片为**渐变封面 + 首字**（服务端 `cover` 为空时的兜底，
   当前版本不下载网络封面）+ 名称 + 分类 + 价格；点击弹出两列画质卡片，共六档：
@@ -94,6 +103,8 @@ cmake --build build-client --config Release
 ## 网络与错误处理
 
 - WinHTTP 错误码统一翻译为中文：连接被拒（服务未启动）、域名解析失败、超时、连接中断、HTTPS 证书错误等。
+- 创建会话的 `POST /api/sessions` 单独使用 35 秒接收超时（节点分配虚拟机 + 拉起 agent 可能超过
+  默认 10 秒）；其他请求仍为 10 秒，避免列表请求长时间占用工作线程。
 - 响应统一按 `{code,msg,data}` 解析：
   - HTTP 2xx 且 `code==0` 视为成功；
   - 非 2xx 优先展示服务端 `msg`，为空时按状态码兜底（400 参数、401 登录过期、403 权限、
@@ -102,6 +113,7 @@ cmake --build build-client --config Release
 - 任意接口返回 401：清空 token、回到登录页并提示「登录已过期」。
 - 会话创建失败时保留画质弹窗，方便改档重试；余额不足、无可用节点的提示来自服务端 msg 或状态码兜底。
 - 列表解析对包装字段做容错：`data` 为数组，或 `items` / `list` / `games` / `sessions` / `rows` 之一。
+- 重新登录会先丢弃磁盘上的旧 token，避免登录失败后下次启动仍拿失效令牌静默重试。
 
 用到的接口：
 
@@ -112,10 +124,12 @@ cmake --build build-client --config Release
 | GET | `/api/me` | 自动恢复登录、刷新余额 |
 | GET | `/api/games` | 游戏库 |
 | GET | `/api/sessions?limit=50` | 我的会话 |
-| POST | `/api/sessions` | 创建会话，取 `session.sessionNo` 与 `stream.wsUrl/token` |
+| POST | `/api/sessions` | 创建会话，取 `session.sessionNo` / `session.id` 与 `stream.wsUrl/token` |
 | POST | `/api/sessions/{id}/stop` | 结束会话并结算 |
 
 心跳（`/heartbeat`）由播放器 `cg-player.exe` 负责，启动器不重复上报。
+启动器创建会话后把 `--control` / `--control-token` / `--session-id` 三项透传给播放器；
+注意 `--session` 是 `sessionNo`，`--session-id` 才是控制面数字主键，两者不能混用。
 
 ## 线程与生命周期
 
@@ -128,14 +142,16 @@ cmake --build build-client --config Release
 
 ## 验证（开发机 macOS，未做 Windows 真机编译）
 
-- 全部源码通过桩头文件 + `clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Wshadow` 检查（Windows/D2D/DWrite/WinHTTP 头由临时桩提供）。
-- JSON 解析器：登录、游戏列表、会话创建等控制面样例响应可正确解析；非法 JSON、\uXXXX、代理对、超长输入均有中文错误定位。
-- 纯逻辑（时间解析、命令行转义、金额/时长格式化、服务器地址规范化）在 macOS 上跑过临时断言脚本，全部通过。
-- UI 用 Fake D2D/DWrite 后端跑通绘制与命中测试：登录页、注册模式、大厅 9 卡、会话列表、
-  六档画质弹窗（两列，含 4K144 的“万兆/高带宽”提示）、结束弹窗、滚动、1024×720 与 760×560；
-  命中 ID 与预期一致，绘制/裁剪矩形无非法值。
-
-> 上述脚本仅用于本次自检，未放入仓库（遵守“不写单元测试”的约定）。
+- 8 个源文件通过桩头文件 + `clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Wshadow` 检查（Windows/D2D/DWrite/WinHTTP 头由临时桩提供）。
+- 无头 UI 冒烟 148 项：登录 / 注册（1280×800、1024×720、200% DPI）、9 卡游戏库与滚动、
+  15 行会话表与滚动、六档画质弹窗（两列，含 4K144 的“万兆/高带宽”提示）、结束弹窗、Toast；
+  命中 ID、面板边界、绘制矩形、clip/layer 平衡全部通过。
+- 应用层冒烟 200 项：真实控制面响应解析（登录 / 游戏 / 会话 / 建会话六档）、
+  400/401/403/404/409 文案透传、token 持久化与退出清理、播放器参数转义、35 秒超时、
+  心跳三项透传、`--session` 与 `--session-id` 区分、Tab/Enter/Esc 与输入光标。
+- 真实接口：临时控制面（127.0.0.1:18190 + 临时 SQLite）逐个 curl 验证登录 / 注册 / 游戏库 /
+  六档建会话 / 心跳 / 停止 / ticket / 钱包 / 会话列表 / 余额不足 / 节点不可用 / 401 / 403。
+- 详细功能清单与结论见 [`docs/audit/client-win.md`](../docs/audit/client-win.md)。
 
 ## 已知限制
 
@@ -148,11 +164,14 @@ cmake --build build-client --config Release
 - 滚动仅支持鼠标滚轮，滚动条不可拖拽；无键盘导航（卡片/列表不可 Tab 聚焦）。
 - 会话列表只做展示与结束：不含重连（`/ticket`）、会话详情、启动前余额预估；
   若播放器未启动，服务端会话会在 90 秒无心跳后自动结算关闭（符合控制面设计）。
+- 退出登录只清理本地登录态，不会结束已启动的播放器/会话；播放器仍会用旧 JWT 心跳并继续计费，
+  需要重新登录后在「我的会话」里结束，或直接关闭播放器等 90 秒自动结算。
 - 4K144 目标码率 80Mbps，需要万兆/高带宽网络与足够强的硬件解码；客户端只负责选择档位，
   实际编码参数由实例 agent 按控制面下发决定。
 - 播放器路径只能改配置文件，没有设置界面；`MessageBox` 是系统 UI，不受深色主题控制。
-- 创建会话的请求若在 10 秒接收超时，服务端可能已经建好会话；客户端会按失败提示，
-  该会话因 90 秒无心跳被服务端自动结算关闭，用户可在「我的会话」里确认后再结束。
+- 心跳参数把控制面登录 JWT 放在子进程命令行里（`--control-token`），本机其他用户可
+  通过进程列表看到；播放器契约要求这样做，更高安全等级需要改成一次性会话令牌或本地 IPC。
+  “找不到播放器”弹窗也会显示含令牌的完整命令行，客户端已加提示要求勿截图/分享。
 
 ## 后续 TODO
 
@@ -162,3 +181,4 @@ cmake --build build-client --config Release
 4. 播放器路径设置界面、启动前检测播放器是否存在并引导。
 5. 列表键盘导航、滚动条拖拽、明暗主题切换。
 6. 在 Windows 真机接入 CI 编译与基础 UI 冒烟测试。
+7. 降低令牌暴露：播放器心跳改用会话级一次性令牌，或由启动器经命名管道/本地 HTTP 代理转发心跳。

@@ -109,6 +109,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/node-agent/tasks", s.nodeAgentAuth(s.handleNodeAgentFetchTask))
 	mux.HandleFunc("POST /api/node-agent/tasks/{id}/result", s.nodeAgentAuth(s.handleNodeAgentTaskResult))
 
+	// 兜底路由：标准库 ServeMux 对“路径存在但方法不匹配”的请求会返回 text/plain 405，
+	// 与文档约定的统一 JSON 响应不一致；这里统一交给 handleFallback 输出 JSON。
+	mux.HandleFunc("/", s.handleFallback)
+
 	return s.withLog(s.withRecover(s.withCORS(mux)))
 }
 
@@ -160,6 +164,12 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"health":  "/api/health",
 		"docs":    "cloudgame/docs/control-api.md",
 	})
+}
+
+// handleFallback 处理未注册的路径或方法：统一返回 JSON 404，避免标准库直接吐
+// text/plain 的 "405 Method Not Allowed" / HTML 404，破坏 {code,msg,data} 契约。
+func (s *Server) handleFallback(w http.ResponseWriter, r *http.Request) {
+	writeErr(w, CodeNotFound, "接口不存在或方法不允许: "+r.Method+" "+r.URL.Path)
 }
 
 // handlePlayerRedirect 把 /player 重定向到 /player/，保证相对资源路径正确。

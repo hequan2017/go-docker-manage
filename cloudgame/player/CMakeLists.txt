@@ -4,7 +4,7 @@
 # 找不到 libwebrtc 或显式 -DCG_TRANSPORT=udp 时回退到裸 UDP 分片收流（bring-up only）。
 #
 # 依赖：
-#   - Windows SDK（D3D11 / DXGI / Direct2D / DirectWrite / WASAPI / Winsock2 / Raw Input）
+#   - Windows SDK（D3D11 / DXGI / Direct2D / DirectWrite / WASAPI / Winsock2 / WinHTTP / Raw Input）
 #   - FFmpeg（libavcodec / libavutil / libswscale，用于 H.264 解码，优先 d3d11va）
 #   - libopus（UDP 回退路径的音频解码）
 #   - libwebrtc（M120/M125，可选；CG_WEBRTC_ROOT 指定）
@@ -45,6 +45,7 @@ add_executable(cg-player
   src/main.cpp
   src/app.cpp
   src/config.cpp
+  src/net/heartbeat.cpp
   src/net/net_init.cpp
   src/net/net_util.cpp
   src/net/ws_client.cpp
@@ -157,6 +158,7 @@ endif()
 target_link_libraries(cg-player PRIVATE
   d3d11 dxgi d2d1 dwrite dxguid
   ole32 ws2_32 winmm user32 gdi32
+  winhttp       # 控制面会话心跳（可选 --control）
   d3dcompiler   # 运行时编译内嵌 HLSL
   ${AVCODEC_LIBRARY} ${AVUTIL_LIBRARY} ${SWSCALE_LIBRARY}
   ${OPUS_LIBRARY}

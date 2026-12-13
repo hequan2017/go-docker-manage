@@ -81,7 +81,9 @@ final class PlayerSessionModel: ObservableObject, Identifiable {
     }
 
     var remainingText: String {
-        guard let remainingSeconds, remainingSeconds > 0 else { return "--" }
+        // nil 表示还不知道（例如刚用 ticket 恢复），0 表示额度已用尽，两者要区分。
+        guard let remainingSeconds else { return "--" }
+        if remainingSeconds <= 0 { return "0 秒" }
         let minutes = remainingSeconds / 60
         let seconds = remainingSeconds % 60
         if minutes > 0 { return "\(minutes) 分 \(seconds) 秒" }

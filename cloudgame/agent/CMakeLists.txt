@@ -117,6 +117,7 @@ set(CG_AGENT_SOURCES
   src/metrics/metrics.cpp
   src/adapt/quality_tiers.cpp
   src/transport/udp_transport.cpp
+  src/transport/offer_sdp_check.cpp
 )
 
 add_executable(cg-agent ${CG_AGENT_SOURCES})

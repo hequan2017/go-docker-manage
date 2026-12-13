@@ -8,9 +8,11 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/version.h>
 #include <libswscale/swscale.h>
 }
 
@@ -31,6 +33,9 @@ void AvLogCallback(void* /*context*/, int level, const char* format, va_list arg
   }
   LogWrite(level <= AV_LOG_ERROR ? "ERROR" : "WARN", "ffmpeg: %s", buffer);
 }
+
+// 连续失败多少次后放弃硬解、切软解。取 3 与 README 的“连续 3 次”一致。
+constexpr int kConsecutiveErrorThreshold = 3;
 
 // 硬解时从候选像素格式里挑 D3D11；其余情况交给 FFmpeg 默认选择。
 AVPixelFormat SelectHardwareFormat(AVCodecContext* /*context*/, const AVPixelFormat* formats) {
@@ -181,33 +186,56 @@ bool H264Decoder::Decode(const uint8_t* data, size_t length, int64_t recv_us, bo
   int result = avcodec_send_packet(context_, packet_);
   if (result == AVERROR(EAGAIN)) {
     // 解码器还有输出没取完，先排空再重发当前包
-    if (!DrainFrames(recv_us, frames, error)) return false;
+    if (!DrainFrames(recv_us, frames, error)) {
+      const int fallback = FallbackToSoftware(data, length, recv_us, keyframe, frames, error);
+      if (fallback >= 0) return fallback == 1;
+      return false;
+    }
     result = avcodec_send_packet(context_, packet_);
   }
 
   if (result < 0 && result != AVERROR_EOF) {
     ++consecutive_errors_;
-    if (hardware_ && consecutive_errors_ >= 3) {
-      CG_LOG_WARN("D3D11VA 连续解码失败，回退 FFmpeg 软解");
-      if (OpenCodec(false, error)) {
-        CG_LOG_INFO("已切换到软解：%s", name_.c_str());
-        return Decode(data, length, recv_us, keyframe, frames, error);
-      }
-      if (error != nullptr) *error = "硬解失败且软解初始化失败";
-      return false;
-    }
+    const int fallback = FallbackToSoftware(data, length, recv_us, keyframe, frames, error);
+    if (fallback >= 0) return fallback == 1;
     if (error != nullptr) *error = "avcodec_send_packet 失败：" + std::to_string(result);
     return false;
   }
-  consecutive_errors_ = 0;
 
-  if (!DrainFrames(recv_us, frames, error)) return false;
+  if (!DrainFrames(recv_us, frames, error)) {
+    // D3D11VA 实际更常见的失败点是取帧（receive_frame / 回读），
+    // 旧实现只在 send_packet 失败时累加并触发回退，导致“连续 3 次失败自动软解”永远不生效。
+    const int fallback = FallbackToSoftware(data, length, recv_us, keyframe, frames, error);
+    if (fallback >= 0) return fallback == 1;
+    return false;
+  }
+
+  // 只有“送入 + 取出”整包都成功才清空计数：若在 send 成功后立刻清零，
+  // 每帧一次的成功会把连续取帧失败打断，同样永远到不了回退阈值。
+  consecutive_errors_ = 0;
 
   const double decode_ms = static_cast<double>(NowUs() - start_us) / 1000.0;
   for (DecodedFrame& frame : *frames) {
     if (frame.decode_ms <= 0.0) frame.decode_ms = decode_ms;
   }
   return true;
+}
+
+int H264Decoder::FallbackToSoftware(const uint8_t* data, size_t length, int64_t recv_us,
+                                    bool keyframe, std::vector<DecodedFrame>* frames,
+                                    std::string* error) {
+  if (!hardware_ || consecutive_errors_ < kConsecutiveErrorThreshold) return -1;
+  CG_LOG_WARN("D3D11VA 连续解码失败 %d 次，回退 FFmpeg 软解", consecutive_errors_);
+  // 丢弃本次失败前已解出的帧：切软解后重解同一包，保留旧输出会造成重复/错序。
+  frames->clear();
+  std::string fallback_error;
+  if (!OpenCodec(false, &fallback_error)) {
+    if (error != nullptr) *error = "硬解连续失败，软解初始化也失败：" + fallback_error;
+    return 0;
+  }
+  CG_LOG_INFO("已切换到软解：%s", name_.c_str());
+  // OpenCodec 成功后 hardware_ 已为 false，递归最多一层，不会反复回退。
+  return Decode(data, length, recv_us, keyframe, frames, error) ? 1 : 0;
 }
 
 bool H264Decoder::DrainFrames(int64_t recv_us, std::vector<DecodedFrame>* frames,
@@ -223,10 +251,19 @@ bool H264Decoder::DrainFrames(int64_t recv_us, std::vector<DecodedFrame>* frames
 
     DecodedFrame decoded;
     if (!ConvertFrame(frame_, recv_us, &decoded, error)) {
+      // 回读/格式转换失败（D3D11VA 的常见失败点之一）也要计入连续失败，
+      // 否则硬解回读一直失败时永远不会触发软解回退。
+      ++consecutive_errors_;
       av_frame_unref(frame_);
       return false;
     }
+    // FFmpeg 6.1 起 AVFrame.key_frame 已废弃，改用 AV_FRAME_FLAG_KEY；
+    // README 要求 FFmpeg 7（libavutil 59），那里旧字段可能已被移除，直接访问会编不过。
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 29, 100)
+    decoded.keyframe = (frame_->flags & AV_FRAME_FLAG_KEY) != 0;
+#else
     decoded.keyframe = frame_->key_frame != 0;
+#endif
     decoded.recv_us = recv_us;
     frames->push_back(std::move(decoded));
     av_frame_unref(frame_);

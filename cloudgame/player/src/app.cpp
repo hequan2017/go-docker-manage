@@ -77,6 +77,7 @@ bool App::Init(std::string* error) {
   decode_thread_ = std::thread(&App::DecodeThreadMain, this);
 
   ConnectSignaling();
+  StartHeartbeat();
   SetStatus("正在连接信令服务…");
   UpdateTitle();
   if (config_.fullscreen) ToggleFullscreen();
@@ -172,9 +173,12 @@ void App::OnWsConnected() {
 #if CG_ENABLE_WEBRTC
   // WebRTC 需要等 ready 里的 iceServers 再建 PeerConnection；UDP 回退连接上即可准备重建媒体。
   session_restart_pending_.store(false);
-  // 新的 WS 代际：允许重新建链，重建预算与“本代已协商”标记复位。
+  // 新的 WS 代际：允许重新建链，重建预算复位。
+  // 注意：这里不能复位 webrtc_negotiated_。若旧 PeerConnection 还在 active（例如 4003 重连时
+  // 对端进程尚未发新 offer），清掉该标记会让随后到达的新 offer 被 SetRemoteDescription 应用
+  // 到已协商过的旧 PC 上（旧 PC 与对端新 PC 的 ICE/DTLS 不匹配），表现为黑屏且不再重建。
+  // “本代是否协商过”由 StartWebRtcLocked 在真正创建新接收端时复位。
   webrtc_rebuild_budget_.store(kWebRtcRebuildBudget);
-  webrtc_negotiated_.store(false);
 #else
   session_restart_pending_.store(true);
 #endif
@@ -307,6 +311,8 @@ void App::HandleSignalMessage(const json::Value& message) {
     if (role == kRoleAgent) {
 #if CG_ENABLE_WEBRTC
       // agent 离开后 PeerConnection 已经没有意义：主线程清理，等 agent 重新入房发新 offer。
+      // 记录请求时的代际，避免清理动作晚于“新 offer 已重建接收端”而误停新连接。
+      webrtc_reset_generation_.store(webrtc_generation_.load());
       webrtc_reset_pending_.store(true);
       webrtc_connected_.store(false);
 #endif
@@ -482,6 +488,68 @@ void App::HandleIceMessage(const json::Value& message) {
 #endif
 }
 
+void App::StartHeartbeat() {
+  if (config_.control.empty()) {
+    CG_LOG_WARN(
+        "未配置 --control/--control-token/--session-id：控制面心跳关闭。"
+        "控制面会在 90 秒无心跳后自动结算并关闭会话（计费/在线时长也会失真）");
+    return;
+  }
+  HeartbeatConfig hb;
+  hb.base_url = config_.control;
+  hb.token = config_.control_token;
+  hb.session_id = config_.control_session_id;
+
+  HeartbeatCallbacks callbacks;
+  callbacks.on_should_stop = [this](int64_t remaining_seconds, const std::string& reason) {
+    std::string message = reason;
+    if (remaining_seconds >= 0) {
+      message += "（剩余 " + std::to_string(remaining_seconds) + " 秒）";
+    }
+    {
+      std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+      heartbeat_message_ = message;
+    }
+    heartbeat_should_stop_.store(true);
+  };
+  callbacks.on_fatal = [this](const std::string& reason) {
+    {
+      std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+      heartbeat_message_ = reason;
+    }
+    heartbeat_fatal_.store(true);
+  };
+
+  std::string error;
+  if (!heartbeat_.Start(hb, std::move(callbacks), &error)) {
+    CG_LOG_ERROR("控制面心跳启动失败：%s", error.c_str());
+  }
+}
+
+void App::PollHeartbeat() {
+  if (heartbeat_fatal_.exchange(false)) {
+    std::string message;
+    {
+      std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+      message = heartbeat_message_;
+    }
+    heartbeat_.Stop();
+    SetStatus("控制面心跳失败：" + message);
+    CG_LOG_ERROR("%s", message.c_str());
+  }
+  if (heartbeat_should_stop_.exchange(false)) {
+    std::string message;
+    {
+      std::lock_guard<std::mutex> lock(heartbeat_mutex_);
+      message = heartbeat_message_;
+    }
+    heartbeat_.Stop();
+    SetStatus(message);
+    CG_LOG_WARN("%s：播放器主动结束（控制面会在心跳超时后完成结算）", message.c_str());
+    Quit();
+  }
+}
+
 #if CG_ENABLE_WEBRTC
 void App::StartWebRtcLocked() {
   webrtc_.Stop();
@@ -513,6 +581,7 @@ void App::StartWebRtcLocked() {
     // ICE 失败不可恢复：PeerConnection 只清理不重建，等 agent 的新 offer。
     // 该回调运行在 WebRTC signaling 线程，这里只置原子标记，实际清理交给主线程 Tick（避免自锁）。
     if (webrtc_generation_.load() != generation) return;  // 旧接收端的迟到回调
+    webrtc_reset_generation_.store(generation);
     webrtc_reset_pending_.store(true);
   };
 
@@ -576,12 +645,19 @@ void App::Tick() {
   restart_session = session_restart_pending_.exchange(false);
 #if CG_ENABLE_WEBRTC
   const bool reset_webrtc = webrtc_reset_pending_.exchange(false);
+  const uint64_t reset_generation = webrtc_reset_generation_.load();
 #endif
 
   if (reset_media) StopMedia();
 
 #if CG_ENABLE_WEBRTC
-  if (reset_webrtc) {
+  if (reset_webrtc && reset_generation != webrtc_generation_.load()) {
+    // 清理请求发出后，WS 线程已经用新 offer 重建了接收端（代际已变）：
+    // 这次清理针对的是旧 PC，直接丢弃，否则会把刚建好的连接停掉（黑屏竞态）。
+    CG_LOG_INFO("忽略过期的 WebRTC 清理请求（请求代际 %llu，当前代际 %llu）",
+                static_cast<unsigned long long>(reset_generation),
+                static_cast<unsigned long long>(webrtc_generation_.load()));
+  } else if (reset_webrtc) {
     // peer-left / ICE failed：PeerConnection 已不可用，清理掉等 agent 的新 offer。
     // 这里不自动重建（对端没发 offer 时重建也没用），重建预算在收到新 offer 时扣减。
     {
@@ -675,6 +751,7 @@ void App::Tick() {
   }
 
   ApplyPendingResize();
+  PollHeartbeat();
   raw_input_.FlushPendingMove();
 
   if (!periodic_timers_running_.load() && stats_window_us_ != 0) {
@@ -684,6 +761,9 @@ void App::Tick() {
     stats_last_received_ = frames_received_.load();
     stats_last_bytes_ = 0;
     stats_last_lost_ = 0;
+    measured_fps_ = 0.0;
+    measured_recv_fps_ = 0.0;
+    measured_bitrate_kbps_ = 0.0;
   }
   if (periodic_timers_running_.load() &&
       (last_stats_send_ms_.load() == 0 || now_ms - last_stats_send_ms_.load() >= 1000)) {
@@ -700,7 +780,13 @@ void App::Tick() {
     SendPing(now_ms);
   }
 
-  bool media_expected = stream_started_;
+  // 只有“声明的参数已到 + 媒体通道已建立”才催 IDR：
+  // WebRTC 收到 stream-info 但还没收到 offer 时，不应该每 1.5s 发一次 request-keyframe。
+  bool media_expected = stream_started_ && (udp_media_active_.load()
+#if CG_ENABLE_WEBRTC
+                                           || webrtc_active_.load()
+#endif
+  );
 #if CG_ENABLE_WEBRTC
   if (webrtc_active_.load() && webrtc_connected_.load()) media_expected = true;
 #endif
@@ -802,6 +888,10 @@ void App::ApplyStreamInfoMedia(const StreamInfo& info) {
     {
       std::lock_guard<std::mutex> lock(stream_mutex_);
       stream_info_ = info;
+      // agent 已在 peer-joined 时先发 stream-info、后发 offer，若这里不置位，
+      // 标题/叠层的分辨率要等到下一次 stream-info（可能整个会话都不再来）。
+      // 只标记“参数已就绪”，真正的媒体就绪仍由 PeerConnection 决定。
+      stream_started_ = true;
     }
     SetStatus("等待 agent 的 WebRTC offer");
     CG_LOG_INFO("stream-info 声明 transport=webrtc，等待 offer（不启动 UDP 回退）");
@@ -1138,6 +1228,10 @@ void App::SendStats(int64_t now_ms) {
   uint64_t lost = 0;
   double jitter_ms = 0.0;
   double bitrate_kbps = 0.0;
+  double loss_percent = 0.0;  // 控制面心跳上报的丢包率（百分比）
+  // WebRTC 模式下优先上报候选对 currentRoundTripTime（媒体面真实 RTT），
+  // 与叠层保持一致；拿不到时回落到 WS ping 的 RTT。agent 侧按 rttMs 记录质量。
+  double media_rtt_ms = 0.0;
 
 #if CG_ENABLE_WEBRTC
   const bool webrtc = webrtc_active_.load();
@@ -1154,6 +1248,8 @@ void App::SendStats(int64_t now_ms) {
     bytes = snapshot.bytes_received;
     lost = snapshot.packets_lost;
     jitter_ms = snapshot.jitter_ms;
+    if (snapshot.valid && snapshot.rtt_ms > 0.0) media_rtt_ms = snapshot.rtt_ms;
+    if (snapshot.valid) loss_percent = snapshot.fraction_lost * 100.0;
     packets_lost_.store(lost);
 #endif
   } else if (udp_) {
@@ -1179,16 +1275,21 @@ void App::SendStats(int64_t now_ms) {
   stats_last_lost_ = lost;
   stats_window_us_ = now_us;
 
+  const double rtt_ms = media_rtt_ms > 0.0 ? media_rtt_ms : rtt_us_.load() / 1000.0;
   char buffer[640] = {};
   snprintf(buffer, sizeof(buffer),
            "{\"type\":\"stats\",\"side\":\"player\",\"fps\":%.1f,\"bitrateKbps\":%.1f,"
            "\"rttMs\":%.1f,\"jitterMs\":%.1f,\"packetsLost\":%llu,\"decodeMs\":%.2f,"
            "\"renderMs\":%.2f,\"queueMs\":%.2f,\"recvFps\":%.1f,\"droppedFrames\":%llu}",
-           measured_fps_, measured_bitrate_kbps_, rtt_us_.load() / 1000.0, jitter_ms,
+           measured_fps_, measured_bitrate_kbps_, rtt_ms, jitter_ms,
            static_cast<unsigned long long>(lost), decode_us_.load() / 1000.0,
            render_us_.load() / 1000.0, queue_us_.load() / 1000.0, measured_recv_fps_,
            static_cast<unsigned long long>(frames_dropped_.load()));
   ws_.SendText(buffer);
+  // 控制面心跳：WS stats 给 agent 看，HTTP 心跳给控制面计费/在线状态用，两者互不替代。
+  if (heartbeat_.enabled()) {
+    heartbeat_.SetMetrics(measured_fps_, measured_bitrate_kbps_, rtt_ms, loss_percent);
+  }
 }
 
 void App::SendPing(int64_t now_ms) {
@@ -1464,20 +1565,24 @@ LRESULT App::WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_SYSKEYDOWN: {
       const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
       const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      // lparam bit30 = 该键此前已按下：这是系统自动重复，不是新的按下沿。
+      // F1/F9/F11 都是“切换”型热键，必须忽略重复，否则按住不放会连续翻转叠层/捕获/全屏
+      // （全屏来回切换会伴随 Win32 窗口状态抖动，鼠标捕获反复 ShowCursor 还会导致光标计数错乱）。
+      const bool repeat = (lparam & (1L << 30)) != 0;
       if (wparam == VK_F1) {
-        ToggleOverlay();
+        if (!repeat) ToggleOverlay();
         return 0;
       }
       if (wparam == VK_F9) {
-        ToggleCapture();
+        if (!repeat) ToggleCapture();
         return 0;
       }
       if (wparam == VK_F11) {
-        ToggleFullscreen();
+        if (!repeat) ToggleFullscreen();
         return 0;
       }
       if (control && shift && (wparam == 'Q' || wparam == 'q')) {
-        Quit();
+        if (!repeat) Quit();
         return 0;
       }
       if (wparam == VK_ESCAPE) {
@@ -1579,6 +1684,15 @@ void App::Shutdown() {
   raw_cv_.notify_all();
   if (decode_thread_.joinable()) decode_thread_.join();
 
+  // 收尾：先释放远端仍按住的键/鼠标（kFocus up + 按键抬起），再发 bye。
+  // 否则 Alt+F4/关窗口退出时远端可能停在“某个键一直按下”的状态，直到 agent 发现 WS 断开。
+  if (ws_.connected()) {
+    raw_input_.OnFocusLost();
+    ws_.SendText("{\"type\":\"bye\",\"reason\":\"player 关闭\"}");
+  }
+
+  // 心跳线程用 WinHTTP，独立于 WS/媒体；先停它，避免 App 成员析构后回调仍在使用 this。
+  heartbeat_.Stop();
   StopMedia();
   ws_.Stop();
   raw_input_.Shutdown();

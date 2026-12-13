@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -327,31 +326,35 @@ func (s *Server) handleAdminDeleteImage(w http.ResponseWriter, r *http.Request) 
 		respondError(w, err)
 		return
 	}
-	if _, err := s.loadImage(id); err != nil {
-		respondError(w, err)
-		return
-	}
-	var children int64
-	if err := s.db.Model(&store.Image{}).Where("parent_id = ?", id).Count(&children).Error; err != nil {
-		respondError(w, err)
-		return
-	}
-	if children > 0 {
-		writeErr(w, CodeConflict, fmt.Sprintf("仍有 %d 个 game 镜像引用该镜像，无法删除", children))
-		return
-	}
-	var unfinished int64
-	if err := s.db.Model(&store.DeployTask{}).
-		Where("image_id = ? AND status IN ?", id, []string{store.DeployPending, store.DeployRunning}).
-		Count(&unfinished).Error; err != nil {
-		respondError(w, err)
-		return
-	}
-	if unfinished > 0 {
-		writeErr(w, CodeConflict, fmt.Sprintf("该镜像仍有 %d 个未完成的部署任务，无法删除", unfinished))
-		return
-	}
-	if err := s.db.Delete(&store.Image{}, id).Error; err != nil {
+	// 存在性、子镜像、未完成任务三项检查与删除放在同一事务：避免检查通过后并发
+	// 创建子镜像/部署任务，删掉仍被引用的镜像。
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		var img store.Image
+		if err := tx.First(&img, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errNotFound("镜像不存在")
+			}
+			return err
+		}
+		var children int64
+		if err := tx.Model(&store.Image{}).Where("parent_id = ?", id).Count(&children).Error; err != nil {
+			return err
+		}
+		if children > 0 {
+			return errConflict("仍有 %d 个 game 镜像引用该镜像，无法删除", children)
+		}
+		var unfinished int64
+		if err := tx.Model(&store.DeployTask{}).
+			Where("image_id = ? AND status IN ?", id, []string{store.DeployPending, store.DeployRunning}).
+			Count(&unfinished).Error; err != nil {
+			return err
+		}
+		if unfinished > 0 {
+			return errConflict("该镜像仍有 %d 个未完成的部署任务，无法删除", unfinished)
+		}
+		return tx.Delete(&store.Image{}, id).Error
+	})
+	if err != nil {
 		respondError(w, err)
 		return
 	}

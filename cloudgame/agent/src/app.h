@@ -50,8 +50,10 @@ class App {
   void HandlePong(const json::Value& message);
 
   void StartTransport(const std::vector<IceServerConfig>& ice_servers);
-  // 对端确认在场后的统一入口：补发 stream-info，再按传输模式启动协商/媒体
-  void OnPeerAvailable(const std::string& trigger, bool resend_stream_info);
+  // 对端确认在场后的统一入口：补发 stream-info，再按传输模式启动协商/媒体。
+  // peer_rejoined=true 表示这是“新连接注册”触发的 peer-joined（同角色旧连接被顶替时
+  // 信令不会补 peer-left），WebRTC 模式需要重建 PeerConnection 重新协商。
+  void OnPeerAvailable(const char* trigger, bool resend_stream_info, bool peer_rejoined);
   // 握手静默超时告警（offer 无 answer / stream-info 无 client-ready），由 Run 循环驱动
   void CheckHandshakeTimeouts(int64_t now_ms);
   void StartMedia();

@@ -229,6 +229,9 @@ void WsClient::Start() {
     SetLastError(err);
     CG_LOG_ERROR("信令地址解析失败: %s", err.c_str());
     running_.store(false);
+    // 参数错误不会再有网络线程重试：立即回调 on_closed，让上层退出而不是静默挂住
+    // （例如 --signaling wss://... 目前不支持，旧实现会一直停在“等待播放端”）。
+    if (cb_.on_closed) cb_.on_closed(err);
     return;
   }
 
@@ -383,6 +386,19 @@ bool WsClient::ConnectOnce(std::string* err) {
     return false;
   }
   sock_.store(static_cast<uintptr_t>(sock));
+
+  // 记录出口 IPv4：stream-info.host 用它告诉播放端 UDP 往哪里发（多网卡时比用信令地址猜更准）。
+  {
+    sockaddr_in local{};
+    int local_len = sizeof(local);
+    if (getsockname(sock, reinterpret_cast<sockaddr*>(&local), &local_len) == 0 && local.sin_family == AF_INET) {
+      char ip[INET_ADDRSTRLEN] = {0};
+      if (inet_ntop(AF_INET, &local.sin_addr, ip, sizeof(ip)) != nullptr) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        local_ip_ = ip;
+      }
+    }
+  }
 
   if (!Handshake(err)) {
     sock_.store(kInvalidSock);
@@ -724,6 +740,11 @@ void WsClient::MarkFatal(int code, const std::string& reason) {
 std::string WsClient::last_error() const {
   std::lock_guard<std::mutex> lock(state_mutex_);
   return last_error_;
+}
+
+std::string WsClient::local_ip() const {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return local_ip_;
 }
 
 void WsClient::MarkClosed() {

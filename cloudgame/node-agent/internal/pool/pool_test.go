@@ -43,6 +43,8 @@ type fakeBackend struct {
 	destroyErr   error
 	heartbeatOK  bool
 	listErr      error
+	// createWait 非 nil 时 Create 会阻塞到该通道关闭或 ctx 取消，用于测试“创建中释放/关闭”等并发路径。
+	createWait chan struct{}
 }
 
 func newFakeBackend() *fakeBackend {
@@ -65,11 +67,23 @@ func (f *fakeBackend) EnsureDifferencingDisk(ctx context.Context, parentPath, di
 
 func (f *fakeBackend) Create(ctx context.Context, spec hyperv.VMSpec) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.createCalls++
 	if f.createErr != nil {
-		return f.createErr
+		err := f.createErr
+		f.mu.Unlock()
+		return err
 	}
+	wait := f.createWait
+	f.mu.Unlock()
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.vms[spec.Name] = &fakeVM{state: hyperv.VMStateRunning, l0: spec.L0Path, l1: spec.L1Path, l2: spec.L2Path}
 	f.disks[spec.L2Path] = spec.L1Path
 	return nil
@@ -193,6 +207,13 @@ func (f *fakeBackend) addVM(name, state string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.vms[name] = &fakeVM{state: state, l2: filepath.Join("sessions", name, "disk.vhdx")}
+}
+
+// setCreateWait 让后续 Create 调用阻塞到 ch 关闭或 ctx 取消。
+func (f *fakeBackend) setCreateWait(ch chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createWait = ch
 }
 
 func (f *fakeBackend) counts() (create, boot, soft, hard, destroys int) {

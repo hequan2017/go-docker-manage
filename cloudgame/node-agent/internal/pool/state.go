@@ -156,13 +156,38 @@ func (p *Pool) saveLocked() error {
 	if err != nil {
 		return fmt.Errorf("序列化池状态失败：%w", err)
 	}
-	tmp := p.opts.StatePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return fmt.Errorf("写入池状态临时文件失败（%s）：%w", tmp, err)
+	if err := writeFileAtomic(p.opts.StatePath, data); err != nil {
+		return fmt.Errorf("写入池状态文件失败（%s）：%w", p.opts.StatePath, err)
 	}
-	if err := os.Rename(tmp, p.opts.StatePath); err != nil {
+	return nil
+}
+
+// writeFileAtomic 临时文件 + fsync + rename 原子替换，避免断电/强杀留下半截 JSON。
+// 失败时清理临时文件，保证 pool.json 要么是旧内容、要么是新内容。
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("替换池状态文件失败（%s）：%w", p.opts.StatePath, err)
+		return err
+	}
+	// fsync 后再 rename；否则断电时 rename 可能先落盘、数据仍在页缓存里。
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }
@@ -199,7 +224,7 @@ func (p *Pool) writeSessionStateLocked(vm *VM) {
 		logx.Errorf("序列化会话状态失败（%s）：%v", vm.Name, err)
 		return
 	}
-	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "state.json"), data); err != nil {
 		logx.Errorf("写入会话状态失败（%s）：%v", vm.Name, err)
 	}
 }

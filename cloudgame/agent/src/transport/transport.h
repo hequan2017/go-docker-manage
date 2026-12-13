@@ -53,6 +53,8 @@ struct TransportStats {
   double fps = 0;
   double encode_ms = 0;
   int bitrate_kbps = 0;
+  int audio_kbps = 0;            // 已编码音频码率；未知（WebRTC 内部 Opus）时为 0
+  uint64_t frames_sent = 0;      // 累计送出的视频帧数（用于 stats.totalFrames）
   uint64_t bytes_sent = 0;
   uint64_t keyframes = 0;
 };
