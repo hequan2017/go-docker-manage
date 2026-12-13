@@ -18,6 +18,7 @@
 
 - **WebRTC 音频**：已改用标准 AudioSource/AudioTrack + 内置 ADM，节点需 VB-Cable 路由系统声；Windows 实机未验证。
 - **Windows 实编**：libwebrtc M120 头文件/链接、NVENC/DXGI/WASAPI 需真机确认。
-- **节点身份**：节点令牌仍全局共享。
-- **部署执行**：node-agent 尚未轮询并执行部署任务。
-- **列表分页**：控制面仅 limit，无 page/pageSize。
+- **零拷贝**：D3D11→CUDA→NVENC 未接。
+- **手柄 / 令牌 argv / 串流令牌 URL**：P1/P2，未做。
+- **镜像构建 API**：目前只有 PowerShell 流水线，控制面只登记镜像。
+- **4K144/弱网**：档位已配，未做真实压测。

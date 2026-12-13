@@ -358,6 +358,10 @@ cd cloudgame/admin-web && npm install && npm run dev
 
 # 跨服务 e2e
 go run ./cloudgame/tools/e2e
+
+# 无 Windows 时演示 NodeAgent 全链路（另开终端）
+go run ./cloudgame/tools/fake-node-agent -addr :18091 -token dev-node-token
+# 控制面节点填 agentUrl=http://127.0.0.1:18091，并打开 NodeAgent.Enabled
 ~~~
 
 ### 7.2 容器化
@@ -396,6 +400,7 @@ cd cloudgame/deploy && docker compose up -d --build
 |---|---|
 | Go 构建/测试/vet | 通过（含原有 GPU 云测试） |
 | 跨服务 e2e | 11 项全通过 |
+| NodeAgent 全链路 | fake-node-agent 实测：分配 → launch → running → 停止 → 回池 |
 | 管理后台构建 | 通过 |
 | macOS 客户端构建 | swift build 通过 |
 | Windows C++ | 桩语法检查通过；**未实编** |
@@ -415,8 +420,11 @@ cd cloudgame/deploy && docker compose up -d --build
 - **光标/手柄**：桌面光标已合成（CPU 路径）；ViGEmBus 手柄未做。
 - **Windows 实编**：libwebrtc M120 接口、NVENC、DXGI 需真机确认。
 - **多副本**：SQLite 单机单写，生产换 PG/MySQL。
+- **串流令牌**：仍走 WS URL query，可能进反代日志；建议改首帧 hello/子协议头。
+- **镜像构建 API**：目前靠 PowerShell 脚本，控制面只登记镜像与部署任务。
+- **4K144**：档位与码率已配，未做真实链路压测。
 
-路线图：Windows 实编 → 零拷贝 → 每节点 token → 部署执行 → 4K144/弱网 → 边缘调度。
+路线图：Windows 实编（含音频 VB-Cable 验证）→ 零拷贝 → 手柄/令牌 argv → 4K144/弱网 → 边缘调度。
 
 ---
 
