@@ -195,7 +195,7 @@ async function submit() {
       ElMessage.success('镜像已更新')
     } else {
       await adminApi.createImage(buildPayload())
-      ElMessage.success('镜像已创建')
+      ElMessage.success('镜像已创建，默认状态为「构建中」，制作完成后请点击「设为就绪」')
     }
     dialogVisible.value = false
     await load()
@@ -236,7 +236,7 @@ async function remove(row) {
     await ElMessageBox.confirm(
       '删除镜像「' +
         row.name +
-        '」后不可恢复；若仍被镜像链或部署任务引用，控制面会拒绝删除（409）。确定继续吗？',
+        '」后不可恢复；若仍有子镜像或未完成部署任务引用，控制面会拒绝删除（409）。确定继续吗？',
       '删除镜像',
       { confirmButtonText: '删除', cancelButtonText: '取消', type: 'error' },
     )
@@ -381,6 +381,14 @@ onMounted(load)
       destroy-on-close
     >
       <el-form ref="formRef" :model="form" :rules="rules" label-position="top">
+        <el-alert
+          v-if="dialogMode === 'create'"
+          class="create-hint"
+          type="info"
+          :closable="false"
+          show-icon
+          title="新登记镜像默认状态为「构建中」，制作完成后请在列表点击「设为就绪」。"
+        />
         <div class="form-grid">
           <el-form-item label="镜像名称" prop="name" class="span-2">
             <el-input v-model="form.name" maxlength="60" show-word-limit placeholder="例如：win11-23h2-base" />
@@ -529,6 +537,10 @@ onMounted(load)
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--ink-400);
+}
+
+.create-hint {
+  margin-bottom: 14px;
 }
 
 @media (max-width: 720px) {

@@ -67,6 +67,12 @@ open http://127.0.0.1:8090/player/
 | `Stream.Secret` | `dev-stream-secret` | **必须与 signaling 的 `Auth.Secret` 一致** |
 | `Stream.PreAuthorizeMinutes` | 30 | 预授权窗口（分钟），最小值 5 |
 | `Stream.TokenTTLSeconds` | 7200 | agent/player 令牌有效期，最小值 600 |
+| `NodeAgent.Token` | `dev-node-token` | 调用节点 node-agent 时携带的共享令牌（`X-Node-Token`） |
+| `NodeAgent.Enabled` | `false` | 开启后创建会话自动申请预热 VM；关闭时保持“创建即 running”的旧行为 |
+| `NodeAgent.ImageID` | `win11-base` | 申请虚拟机使用的系统镜像标识 |
+| `NodeAgent.TimeoutMs` | `5000` | 调用节点分配/查询/释放接口的超时（毫秒） |
+| `NodeAgent.PollIntervalMs` | `2000` | 202 排队后的状态轮询间隔（毫秒，最小 200） |
+| `NodeAgent.ReadyTimeoutSeconds` | `90` | 排队等待就绪的最长时间，超时置 failed 并释放节点 |
 | `WebPlayer.Dir` | `cloudgame/web-player` | 静态播放页目录，缺失时 `/player/` 返回 404 并打印提示 |
 | `CORS.AllowedOrigins` | `localhost:5173`、`127.0.0.1:5173` | 管理后台开发服务器来源 |
 | `IceServers` | Google STUN | 随 `stream` 下发给播放端 |
@@ -89,7 +95,7 @@ open http://127.0.0.1:8090/player/
 | 游戏库 | `GET /api/games?category=&keyword=`、`GET /api/games/{id}`（公开只读） |
 | 会话 | `POST /api/sessions`、`GET /api/sessions`、`GET /api/sessions/{id}`、`POST /{id}/heartbeat`、`POST /{id}/stop`、`POST /{id}/ticket` |
 | 钱包 | `GET /api/wallet`、`POST /api/wallet/recharge` |
-| 管理端 | `stats`、`games` CRUD、`nodes` CRUD + `/{id}/health`、`sessions` + `kill` + `agent-command`、`users` + `PUT` + `wallet`、`orders` |
+| 管理端 | `stats`、`games` CRUD、`nodes` CRUD + `/{id}/health` + `/{id}/pool`、`sessions` + `kill` + `agent-command`、`users` + `PUT` + `wallet`、`orders` |
 
 `GET /api/admin/stats` 的字段：`onlineSessions`、`todaySessions`、`todayRevenueCents`、`userCount`、
 `onlineNodes`、`nodeCount`、`gameCount`、`avgDurationSeconds`。
@@ -132,7 +138,9 @@ payload = {"sid":"<sessionNo>","role":"agent|player","exp":<unix 秒>}
 ### 4. 计费与状态机
 
 状态：`creating → running → closing → closed`，异常 `failed`，欠费 `arrears`。
-当前由管理员手动拉起 agent，创建后直接进入 `running`，`creating` 预留给后续节点 agent 注册回调。
+接入虚拟机池后（`NodeAgent.Enabled=true` 且节点配置 `agentUrl`），创建会话先进入 `creating`：
+节点池命中（200）立即转 `running`，池空排队（202）轮询到虚拟机 ready/allocated 后才转 `running` 并开始计费；
+未接入时保持旧的“创建即 running”行为。
 
 - **预授权**：创建时校验余额 ≥ `单价 × 30 分钟`，**不冻结、不扣款**；不足返回 409 / code 40901。
 - **心跳计费**：`ceil(usedSeconds/60)` 得到应计分钟数，只对新增分钟扣费，写 `consume` 流水；
@@ -171,6 +179,26 @@ cg-agent.exe --signaling ws://127.0.0.1:8443/ws --session CG202612130001 --token
 `SetMaxOpenConns(1)` + WAL + `busy_timeout=5000`：SQLite 同一时刻只允许一个写事务，单连接把
 心跳计费、停止结算、超时回收之间的写竞争彻底串行化，避免 `SQLITE_BUSY`。读多写少的演示/单机场景足够，
 生产多副本应换 PostgreSQL/MySQL。
+
+### 8. 节点虚拟机池接入（node-agent）
+
+节点新增 `agentUrl`（管理端 `POST/PUT /api/admin/nodes` 接受并原样返回），指向该节点 node-agent 的
+HTTP 地址（如 `http://10.0.0.8:9100`）。创建会话的编排：
+
+1. 原有校验、30 分钟预授权、节点并发占用不变；插入会话后若 `NodeAgent.Enabled=true` 且节点
+   `agentUrl` 非空，则 `POST {agentUrl}/api/vms {sessionId,imageId,gameId}`，超时 `NodeAgent.TimeoutMs`。
+2. **200**：写 `vmName`、`status=running`、`startedAt=now`（开始计费）。
+3. **202**：写 `vmName`、`status=creating`、`estimatedReadySeconds`，后台协程每 `PollIntervalMs`
+   查询 `GET {agentUrl}/api/vms`；找到该 `vmName` 且状态为 `ready/allocated` 后置 `running`、
+   `startedAt=now`。超过 `ReadyTimeoutSeconds` 置 `failed` 并释放节点并发（兜底协程也会清理
+   进程重启后遗留的 `creating` 会话）。
+4. 其他状态码或网络错误：置 `failed`、释放节点并发、返回 **502 / code 50200**，不产生扣费。
+5. 停止 / 管理员 kill / 90 秒心跳超时统一结算后，异步 `POST {agentUrl}/api/vms/{vmName}/release`
+   `{"reset":true}`；释放失败只记日志，不影响会话关闭。
+
+`sessionView` 增加 `vmName` 与 `estimatedReadySeconds`（排队中按创建时间递减，就绪后归零）。
+`GET /api/admin/nodes/{id}/pool` 代理节点 `GET /api/pool`（3 秒超时），成功时原样返回节点 JSON，
+失败或未配置 `agentUrl` 返回 502。
 
 ## 与管理后台 / 播放器的契约对齐
 
@@ -230,9 +258,40 @@ GET /player/          -> HTTP 200（cloudgame/web-player 已存在）
 非法画质 / 非法单价   -> HTTP 400, code=40000
 ```
 
+### 节点虚拟机池验证（Enabled=true，/tmp fake node-agent）
+
+`go build ./...`、`go vet ./cloudgame/control/...` 均通过；默认配置（`NodeAgent.Enabled=false`）
+下用独立端口与临时库跑 `cloudgame/tools/e2e`（signaling 在 8443），11 项检查全部通过：
+
+```text
+go run ./cloudgame/tools/e2e -control http://127.0.0.1:18090
+  PASS admin/demo 登录、游戏列表、创建会话、agent 令牌
+  PASS agent/player 入房、SDP/ICE/22 字节输入帧透传
+  PASS 心跳计费、停止并结算
+  结果：全部通过
+```
+
+再用 `/tmp/cg-fake/fakeagent.go` 模拟 node-agent（200 命中 / 202 排队并在两次 GET 后 allocated /
+500 失败 / 202 永不 ready），控制面开 `Enabled=true`、`PollIntervalMs=300`、`ReadyTimeoutSeconds=4`，
+通过管理端给节点配置 `agentUrl` 后验证：
+
+```text
+PUT /api/admin/nodes/1 {"agentUrl":"http://127.0.0.1:19100"} -> 返回 agentUrl，配置生效
+GET /api/admin/nodes/1/pool -> 原样返回 {"code":0,...,"data":{"nodeName":"fake-node",...}}
+200 路径：创建会话 -> status=running、vmName=fake-vm-2；stop 后 fake 收到
+          POST /api/vms/fake-vm-2/release {"reset":true}
+202 路径：创建响应 status=creating、vmName=fake-vm-3、estimatedReadySeconds=3；
+          creating 心跳 -> status=creating、billedCents=0、usedSeconds=0、shouldStop=false；
+          轮询后 -> status=running、startedAt 更新；stop 后释放该 VM
+500 路径：POST /api/sessions -> HTTP 502 code=50200，会话入库 failed，
+          节点 activeSessions 0 -> 0（无泄漏）
+超时路径：202 后 VM 一直 creating -> 4 秒后 status=failed、lastError="等待节点虚拟机就绪超时"，
+          节点 activeSessions 0 -> 0
+```
+
 ## 未完成 TODO
 
-- [ ] 节点 agent 注册/心跳回调：目前 `creating` 状态未使用，管理员需手动复制命令到节点拉起 agent。
+- [ ] guest 内 agent 自动注册/心跳回调：控制面已负责 VM 分配与回收，但管理员仍需复制 `agent-command` 到 VM 内拉起 agent。
 - [ ] 预授权真正冻结资金（`wallets.frozen_cents` 目前恒 0），防止同一余额开多个会话。
 - [ ] 每用户并发会话上限（当前仅受节点容量限制）。
 - [ ] 令牌吊销/黑名单：`ticket` 只会重签，旧令牌在 TTL 内仍可用。

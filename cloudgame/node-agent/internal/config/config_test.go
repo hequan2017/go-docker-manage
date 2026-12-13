@@ -48,6 +48,9 @@ func TestNormalizeDefaults(t *testing.T) {
 	if c.AutoCreateGameDisk == nil || !*c.AutoCreateGameDisk {
 		t.Fatalf("AutoCreateGameDisk 默认应为 true")
 	}
+	if c.SoftResetAllUserTemp == nil || !*c.SoftResetAllUserTemp {
+		t.Fatalf("SoftResetAllUserTemp 默认应为 true")
+	}
 	if c.ImagesRoot != filepath.Join(c.VMRoot, "images") || c.SessionsRoot != filepath.Join(c.VMRoot, "sessions") {
 		t.Fatalf("派生目录错误: %q %q", c.ImagesRoot, c.SessionsRoot)
 	}

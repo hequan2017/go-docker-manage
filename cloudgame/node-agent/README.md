@@ -35,6 +35,8 @@ C:\cg\
 
 差分链：`disk.vhdx → games\<gameId>.vhdx → system.vhdx`。改父盘/换镜像必须先关机；
 GPU-P 虚拟机**不能**使用 Hyper-V checkpoint/快照/热迁移，创建时会禁用检查点。
+硬重置删 L2 前会校验 `VhdType=Differencing`、`ParentPath` 非空且父盘存在；
+校验失败会拒绝删盘并转 `failed` 清理重建，避免误删基础镜像或把 VM 留在缺盘状态。
 
 池状态机：
 
@@ -58,7 +60,6 @@ cloudgame/node-agent/
   internal/pool/           # 预热池、状态机、pool.json、补池与巡检
   internal/api/            # HTTP JSON 接口
   internal/control/        # 控制面心跳
-  guest/reset-session.ps1  # guest 内软重置脚本示例（需按游戏白名单调整）
   README.md
 ```
 
@@ -105,6 +106,7 @@ GOOS=windows GOARCH=amd64 go build -o cg-node-agent.exe ./cloudgame/node-agent
 | `BootTimeoutSeconds` | `120` | 等 Integration Services Heartbeat 的超时。 |
 | `CommandTimeoutSeconds` | `300` | 单条 PowerShell 超时。 |
 | `SoftResetTimeoutSeconds` | `30` | 软重置超时（目标 <3s）。 |
+| `SoftResetAllUserTemp` | `true` | 软重置时给 guest 脚本加 `-AllUserTemp`，清理所有用户临时目录。 |
 | `HardResetEvery` | `20` | 自上次硬重置后，软重置 N 局后下一局改硬重置（建议 10–20）。 |
 | `HardResetSessionSeconds` | `7200` | 单局超过 2 小时释放时直接硬重置。 |
 | `ColdStartEstimateSeconds` | `40` | 池空时返回给控制面的预计等待秒数。 |
@@ -169,7 +171,8 @@ sc.exe delete cg-node-agent
 - 宿主机 `Get-VMHostPartitionableGpu` 能看到可分区 GPU；
 - guest 镜像内已复制宿主机 NVIDIA 驱动（DriverStore + `nvapi64.dll` 等），可参考 [`host-windows/gpu-p/New-GameVm.ps1`](../host-windows/gpu-p/New-GameVm.ps1)；
 - L0 镜像已 sysprep、安装 Integration Services；guest 内启用 Heartbeat；
-- guest 内放置 `C:\cg\reset-session.ps1`（可用 [`guest/reset-session.ps1`](guest/reset-session.ps1) 作起点）；
+- guest 内放置 `C:\cg\reset-session.ps1`（由镜像流水线从 [`guest/reset-session.ps1`](../guest/reset-session.ps1) 安装）；
+- 镜像制作时用 `guest/install-agent.ps1 -Arguments "<agent 启动参数>"`（参数名是 `-Arguments`，`-Args` 只是别名）；
 - 每台 VM 预留低地址 MMIO 1GB / 高地址 MMIO 32GB（创建脚本已设置）；
 - **不要**对 GPU-P VM 使用 checkpoint/快照/热迁移；
 - 生产环境确认 Windows/游戏批量授权。
@@ -306,6 +309,8 @@ Invoke-RestMethod "$base/api/pool/replenish" -Method Post -ContentType applicati
   **权限边界是凭据文件的 ACL 和宿主机管理员权限**，不是这种编码。
 - guest 内 `reset-session.ps1` 只接受固定路径 + `-SessionId`，不接受任意命令；
   脚本只按白名单结束游戏/平台进程，不还原注册表/驱动。
+- guest 脚本把杀进程/删文件视为破坏性操作，**必须带 `-Confirm`**（或 `-DryRun`）；
+  node-agent 会在 PowerShell Direct 调用里自动追加 `-Confirm`，并按 `SoftResetAllUserTemp` 追加 `-AllUserTemp`。
 - 常见问题：
 
 | 现象 | 排查 |

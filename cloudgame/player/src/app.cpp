@@ -155,7 +155,12 @@ void App::ConnectSignaling() {
 
 void App::OnWsConnected() {
   ws_connected_.store(true);
+#if CG_ENABLE_WEBRTC
+  // WebRTC 需要等 ready 里的 iceServers 再建 PeerConnection；UDP 回退连接上即可准备重建媒体。
+  session_restart_pending_.store(false);
+#else
   session_restart_pending_.store(true);
+#endif
 
   char buffer[512] = {};
   snprintf(buffer, sizeof(buffer),
@@ -250,6 +255,8 @@ void App::HandleSignalMessage(const json::Value& message) {
         CG_LOG_INFO("信令下发 %zu 个 ICE 服务器（下次建链生效）", servers.size());
       }
     }
+    // ready 已带 iceServers，主线程据此建 PeerConnection（或重建上一次会话的接收端）。
+    session_restart_pending_.store(true);
     SetStatus("已入房，等待 agent 的 offer / stream-info");
     CG_LOG_INFO("ready：peerCount=%lld", static_cast<long long>(message.GetInt("peerCount", 0)));
     return;
@@ -471,7 +478,8 @@ void App::Tick() {
     if (!webrtc_active_.load()) {
       StopMedia();
       std::lock_guard<std::mutex> lock(webrtc_mutex_);
-      StartWebRtcLocked();
+      // 等锁期间 WS 线程可能已经因 offer 先启动了接收端，这里再确认一次，避免把已协商的连接重建掉。
+      if (!webrtc_active_.load()) StartWebRtcLocked();
     }
 #else
     StopMedia();
@@ -547,6 +555,7 @@ void App::Tick() {
 
 bool App::StartUdpMedia(const StreamInfo& info) {
   StopMedia();
+  udp_media_active_.store(true);
 
   {
     std::lock_guard<std::mutex> lock(stream_mutex_);
@@ -612,6 +621,7 @@ bool App::StartUdpMedia(const StreamInfo& info) {
 }
 
 void App::StopMedia() {
+  udp_media_active_.store(false);
   if (udp_) {
     udp_->Stop();
     udp_.reset();
@@ -713,14 +723,13 @@ void App::DecodeThreadMain() {
       hint_height = stream_info_.height;
     }
     if (reinitialize) {
-#if CG_ENABLE_WEBRTC
-      if (webrtc_active_.load()) {
-        // WebRTC 模式由自定义 VideoDecoder 负责解码，这条线程不需要再建一个软/硬解器。
+      if (!udp_media_active_.load()) {
+        // WebRTC 模式（或还没有 UDP 会话）由自定义 VideoDecoder 负责解码，
+        // 这条线程不需要再建一个软/硬解器。
         decoder_.Close();
         decoder_ready = false;
         continue;
       }
-#endif
       decoder_.Close();
       decoder_ready = false;
       std::string error;

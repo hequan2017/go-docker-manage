@@ -259,9 +259,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		alloc, allocErr := s.allocateSessionVM(allocCtx, nodeAgentURL, sess)
 		cancel()
 		if allocErr != nil {
-			s.failCreatingSession(sess.ID, "节点分配虚拟机失败："+allocErr.Error())
+			s.failCreatingSession(sess.ID, allocErr.Error())
 			logx.Errorf("创建会话 %s 失败：%v", sess.SessionNo, allocErr)
-			writeErr(w, CodeBadGateway, "节点分配虚拟机失败："+allocErr.Error())
+			writeErr(w, CodeBadGateway, allocErr.Error())
 			return
 		}
 		if alloc.Accepted {

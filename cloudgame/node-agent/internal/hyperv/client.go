@@ -157,10 +157,19 @@ func (c *Client) HardReset(ctx context.Context, req HardResetRequest) error {
 	if _, err := c.run(ctx, "等待虚拟机 "+req.VMName+" 关机", scriptWaitOff(req.VMName, 30)); err != nil {
 		return fmt.Errorf("硬重置虚拟机 %s 失败（等待关机）：%w", req.VMName, err)
 	}
+	parentPath := req.L1Path
+	if out, err := c.run(ctx, "校验会话盘 "+req.L2Path, scriptValidateSessionDisk(req.L2Path)); err != nil {
+		return fmt.Errorf("硬重置虚拟机 %s 失败（校验会话盘）：%w", req.VMName, err)
+	} else if actual, ok := strings.CutPrefix(out, "ok|"); ok && strings.TrimSpace(actual) != "" {
+		// 用磁盘实际父盘重建，避免配置路径大小写/短路径差异导致误判；同时保证不会删基础镜像。
+		parentPath = strings.TrimSpace(actual)
+	} else {
+		return fmt.Errorf("硬重置虚拟机 %s 失败（校验会话盘）：无法识别校验结果 %q", req.VMName, out)
+	}
 	if err := c.removeDisk(ctx, req.L2Path); err != nil {
 		return fmt.Errorf("硬重置虚拟机 %s 失败（删除会话盘）：%w", req.VMName, err)
 	}
-	if err := c.EnsureDifferencingDisk(ctx, req.L1Path, req.L2Path); err != nil {
+	if err := c.EnsureDifferencingDisk(ctx, parentPath, req.L2Path); err != nil {
 		return fmt.Errorf("硬重置虚拟机 %s 失败（重建会话盘）：%w", req.VMName, err)
 	}
 	if err := c.Start(ctx, req.VMName); err != nil {

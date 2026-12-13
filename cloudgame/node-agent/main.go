@@ -82,6 +82,7 @@ func main() {
 		OpTimeout:            time.Duration(c.CommandTimeoutSeconds) * time.Second,
 		BootTimeout:          time.Duration(c.BootTimeoutSeconds) * time.Second,
 		SoftResetTimeout:     time.Duration(c.SoftResetTimeoutSeconds) * time.Second,
+		SoftResetAllUserTemp: *c.SoftResetAllUserTemp,
 		MaxConcurrentCreates: c.MaxConcurrentCreates,
 		HardResetEvery:       c.HardResetEvery,
 		HardResetSessionAge:  time.Duration(c.HardResetSessionSeconds) * time.Second,

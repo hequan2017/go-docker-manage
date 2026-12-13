@@ -83,6 +83,8 @@ type Config struct {
 	BootTimeoutSeconds int `json:",optional"`
 	// SoftResetTimeoutSeconds 软重置命令超时，默认 30 秒（目标 <3s）。
 	SoftResetTimeoutSeconds int `json:",optional"`
+	// SoftResetAllUserTemp 软重置时是否给 guest 脚本加 -AllUserTemp（清理所有用户临时目录），默认 true。
+	SoftResetAllUserTemp *bool `json:",optional"`
 	// HardResetEvery 每 N 局做一次硬重置，默认 20（建议 10-20）。
 	HardResetEvery int `json:",optional"`
 	// HardResetSessionSeconds 单局超过该秒数时释放直接走硬重置，默认 7200。
@@ -269,6 +271,10 @@ func (c *Config) Normalize() error {
 	}
 	if c.SoftResetTimeoutSeconds < 5 || c.SoftResetTimeoutSeconds > 300 {
 		return fmt.Errorf("配置项 SoftResetTimeoutSeconds 必须在 5-300 之间，当前为 %d", c.SoftResetTimeoutSeconds)
+	}
+	if c.SoftResetAllUserTemp == nil {
+		v := true
+		c.SoftResetAllUserTemp = &v
 	}
 	if c.HardResetEvery == 0 {
 		c.HardResetEvery = 20

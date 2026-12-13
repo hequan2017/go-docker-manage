@@ -192,16 +192,37 @@ func scriptSoftReset(req SoftResetRequest) string {
 	b.WriteString("$guestUser = " + psQuote(req.GuestUser) + "\r\n")
 	b.WriteString("$secure = ConvertTo-SecureString " + psQuote(req.GuestPassword) + " -AsPlainText -Force\r\n")
 	b.WriteString("$cred = New-Object System.Management.Automation.PSCredential($guestUser, $secure)\r\n")
+	b.WriteString(fmt.Sprintf("$allUserTemp = $%t\r\n", req.AllUserTemp))
 	b.WriteString("try {\r\n")
-	b.WriteString("    $result = Invoke-Command -VMName $vmName -Credential $cred -ErrorAction Stop -ArgumentList $scriptPath, $sessionId -ScriptBlock {\r\n")
-	b.WriteString("        param($guestScript, $sid)\r\n")
-	b.WriteString("        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $guestScript -SessionId $sid\r\n")
+	b.WriteString("    $result = Invoke-Command -VMName $vmName -Credential $cred -ErrorAction Stop -ArgumentList $scriptPath, $sessionId, $allUserTemp -ScriptBlock {\r\n")
+	b.WriteString("        param($guestScript, $sid, $cleanAllUsers)\r\n")
+	b.WriteString("        $guestArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $guestScript, '-SessionId', $sid, '-Confirm')\r\n")
+	b.WriteString("        if ($cleanAllUsers) { $guestArgs += '-AllUserTemp' }\r\n")
+	b.WriteString("        & powershell.exe @guestArgs\r\n")
 	b.WriteString("        if ($LASTEXITCODE -ne 0) { throw ('reset-session.ps1 exit code ' + $LASTEXITCODE) }\r\n")
 	b.WriteString("        Write-Output 'soft-reset-ok'\r\n")
 	b.WriteString("    }\r\n")
 	b.WriteString("    Write-Output $result\r\n")
 	b.WriteString("}\r\n")
 	b.WriteString(failBlock(""))
+	return b.String()
+}
+
+// scriptValidateSessionDisk 删除 L2 前校验：必须是 Differencing、有 ParentPath、父盘存在且与期望一致。
+// 防止路径配置错误时误删基础镜像/系统盘，或把 VM 留在缺盘状态。
+func scriptValidateSessionDisk(diskPath string) string {
+	var b strings.Builder
+	b.WriteString(prologue)
+	b.WriteString("$disk = " + psQuote(diskPath) + "\r\n")
+	b.WriteString("if (-not (Test-Path -LiteralPath $disk)) { throw ('Session differencing disk not found: ' + $disk) }\r\n")
+	b.WriteString("$vhd = Get-VHD -Path $disk -ErrorAction Stop\r\n")
+	b.WriteString("$vhdType = [string]$vhd.VhdType\r\n")
+	b.WriteString("if ($vhdType -ne 'Differencing') { throw ('Refusing to delete disk because VhdType is not Differencing: VhdType=' + $vhdType + ', Path=' + $disk) }\r\n")
+	b.WriteString("$parent = [string]$vhd.ParentPath\r\n")
+	b.WriteString("if ([string]::IsNullOrWhiteSpace($parent)) { throw ('Differencing disk has no ParentPath: ' + $disk) }\r\n")
+	b.WriteString("if ($parent -eq $disk) { throw ('Differencing disk parent equals itself: ' + $disk) }\r\n")
+	b.WriteString("if (-not (Test-Path -LiteralPath $parent)) { throw ('Differencing disk parent is missing: ' + $parent + ' (disk=' + $disk + ')') }\r\n")
+	b.WriteString("Write-Output ('ok|' + $parent)\r\n")
 	return b.String()
 }
 

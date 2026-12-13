@@ -160,14 +160,20 @@ func TestSoftReset(t *testing.T) {
 	}
 	err := c.SoftReset(context.Background(), SoftResetRequest{
 		VMName: "cg-1", ScriptPath: `C:\cg\reset-session.ps1`, SessionID: "s-1",
-		GuestUser: "cgadmin", GuestPassword: "p@ss'word",
+		GuestUser: "cgadmin", GuestPassword: "p@ss'word", AllUserTemp: true,
 	})
 	if err != nil {
 		t.Fatalf("SoftReset 失败: %v", err)
 	}
 	_, scripts := f.snapshot()
 	s := scripts[0]
-	for _, want := range []string{"Invoke-Command -VMName $vmName", "ConvertTo-SecureString 'p@ss''word'", "reset-session.ps1 exit code"} {
+	for _, want := range []string{
+		"Invoke-Command -VMName $vmName",
+		"ConvertTo-SecureString 'p@ss''word'",
+		"-SessionId', $sid, '-Confirm'",
+		"$guestArgs += '-AllUserTemp'",
+		"reset-session.ps1 exit code",
+	} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("软重置脚本缺少 %q\n%s", want, s)
 		}
@@ -176,20 +182,21 @@ func TestSoftReset(t *testing.T) {
 
 func TestHardResetFlow(t *testing.T) {
 	f := &fakeRunner{outputs: []string{
-		"stopped", // stop
-		"off",     // wait off
-		"removed", // remove disk
-		"created", // ensure diff
-		"started", // start
-		"OK",      // heartbeat for WaitBoot
+		"stopped",                               // stop
+		"off",                                   // wait off
+		`ok|C:\cg\images\img\games\actual.vhdx`, // validate session disk (actual parent wins)
+		"removed",                               // remove disk
+		"created",                               // ensure diff
+		"started",                               // start
+		"OK",                                    // heartbeat for WaitBoot
 	}}
 	c := newTestClient(f)
 	err := c.HardReset(context.Background(), HardResetRequest{VMName: "cg-1", L1Path: "l1", L2Path: "l2"})
 	if err != nil {
 		t.Fatalf("HardReset 失败: %v", err)
 	}
-	ops, _ := f.snapshot()
-	want := []string{"停止虚拟机 cg-1", "等待虚拟机 cg-1 关机", "删除差分盘 l2", "准备差分盘 l2", "启动虚拟机 cg-1", "探测虚拟机 cg-1 心跳"}
+	ops, scripts := f.snapshot()
+	want := []string{"停止虚拟机 cg-1", "等待虚拟机 cg-1 关机", "校验会话盘 l2", "删除差分盘 l2", "准备差分盘 l2", "启动虚拟机 cg-1", "探测虚拟机 cg-1 心跳"}
 	if len(ops) != len(want) {
 		t.Fatalf("操作序列长度错误: %#v", ops)
 	}
@@ -197,6 +204,31 @@ func TestHardResetFlow(t *testing.T) {
 		if ops[i] != want[i] {
 			t.Fatalf("操作序列错误，第 %d 个 = %q，期望 %q", i, ops[i], want[i])
 		}
+	}
+	validationScript := scripts[2]
+	for _, wantPart := range []string{"VhdType", "ParentPath", "Differencing"} {
+		if !strings.Contains(validationScript, wantPart) {
+			t.Fatalf("磁盘校验脚本缺少 %q\n%s", wantPart, validationScript)
+		}
+	}
+	if !strings.Contains(scripts[4], `$parent = 'C:\cg\images\img\games\actual.vhdx'`) {
+		t.Fatalf("重建差分盘应使用磁盘实际父盘\n%s", scripts[4])
+	}
+}
+
+func TestHardResetRejectsNonDifferencingDisk(t *testing.T) {
+	f := &fakeRunner{
+		outputs: []string{"stopped", "off"},
+		errs:    []error{nil, nil, errors.New("Refusing to delete disk because VhdType is not Differencing: VhdType=Fixed")},
+	}
+	c := newTestClient(f)
+	err := c.HardReset(context.Background(), HardResetRequest{VMName: "cg-1", L1Path: "l1", L2Path: "l2"})
+	if err == nil || !strings.Contains(err.Error(), "校验会话盘") || !strings.Contains(err.Error(), "Differencing") {
+		t.Fatalf("非差分盘应拒绝删除并给出清晰错误: %v", err)
+	}
+	ops, _ := f.snapshot()
+	if len(ops) != 3 {
+		t.Fatalf("校验失败后不应继续删除磁盘，操作序列: %#v", ops)
 	}
 }
 

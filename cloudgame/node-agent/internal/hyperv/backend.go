@@ -55,6 +55,8 @@ type SoftResetRequest struct {
 	GuestUser string
 	// GuestPassword guest 密码；只出现在 EncodedCommand 中，不出现在进程命令行。
 	GuestPassword string
+	// AllUserTemp 是否让 guest 脚本清理所有用户临时目录（-AllUserTemp）。
+	AllUserTemp bool
 }
 
 // HardResetRequest 硬重置参数：关机、删 L2、重建 L2、开机、等心跳。

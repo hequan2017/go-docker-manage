@@ -52,6 +52,8 @@ MaxConcurrentCreates: 2
 BootTimeoutSeconds: 120
 CommandTimeoutSeconds: 300
 SoftResetTimeoutSeconds: 30
+# 软重置时让 guest 脚本清理所有用户临时目录（-AllUserTemp）。
+SoftResetAllUserTemp: true
 HardResetEvery: 20
 HardResetSessionSeconds: 7200
 ColdStartEstimateSeconds: 40

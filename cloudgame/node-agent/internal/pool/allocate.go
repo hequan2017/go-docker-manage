@@ -337,6 +337,7 @@ func (p *Pool) softReset(name, sessionID string) error {
 		ScriptPath:    p.opts.GuestScriptPath,
 		GuestUser:     p.opts.GuestUser,
 		GuestPassword: p.opts.GuestPassword,
+		AllUserTemp:   p.opts.SoftResetAllUserTemp,
 	})
 	if err != nil {
 		return err

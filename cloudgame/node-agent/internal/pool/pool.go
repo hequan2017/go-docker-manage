@@ -107,6 +107,8 @@ type Options struct {
 	BootTimeout time.Duration
 	// SoftResetTimeout 软重置命令超时。
 	SoftResetTimeout time.Duration
+	// SoftResetAllUserTemp 是否让 guest 脚本清理所有用户临时目录。
+	SoftResetAllUserTemp bool
 	// MaxConcurrentCreates 同时创建上限。
 	MaxConcurrentCreates int
 	// HardResetEvery 每 N 局硬重置一次。

@@ -173,6 +173,7 @@ class App {
 
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> session_restart_pending_{false};
+  std::atomic<bool> udp_media_active_{false};
   std::atomic<bool> force_redraw_{true};
   std::atomic<int64_t> last_ping_ms_{0};
   std::atomic<int64_t> rtt_us_{0};
