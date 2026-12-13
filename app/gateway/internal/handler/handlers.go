@@ -12,37 +12,43 @@ import (
 	"github.com/zeromicro/go-zero/rest/httpx"
 )
 
-// RegisterHandlers 注册全部路由(公开路由 + JWT 路由)
+// RegisterHandlers 注册全部路由(公开路由 + 用户 JWT 路由 + 管理员路由)
 func RegisterHandlers(server *rest.Server, svcCtx *svc.ServiceContext, jwtSecret string) {
-	// 公开路由
+	// ---------- 公开路由 ----------
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/api/health", Handler: healthHandler()},
 		{Method: http.MethodPost, Path: "/api/auth/register", Handler: registerHandler(svcCtx)},
 		{Method: http.MethodPost, Path: "/api/auth/login", Handler: loginHandler(svcCtx)},
 	})
 
-	// 需登录路由
+	// ---------- 登录用户:个人中心 / GPU 市场 / 钱包 / 实例 ----------
 	server.AddRoutes([]rest.Route{
 		{Method: http.MethodGet, Path: "/api/user/info", Handler: userInfoHandler(svcCtx)},
+		{Method: http.MethodPut, Path: "/api/user/password", Handler: changePasswordHandler(svcCtx)},
 
-		{Method: http.MethodGet, Path: "/api/nodes", Handler: nodeListHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/nodes", Handler: nodeCreateHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/nodes/:nodeId/health", Handler: nodeHealthHandler(svcCtx)},
-		{Method: http.MethodDelete, Path: "/api/nodes/:nodeId", Handler: nodeDeleteHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/plans", Handler: planListHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/plans/:planId", Handler: planGetHandler(svcCtx)},
 
-		{Method: http.MethodGet, Path: "/api/nodes/:nodeId/containers", Handler: containerListHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/nodes/:nodeId/containers", Handler: containerCreateHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/nodes/:nodeId/containers/:containerId/:action", Handler: containerActionHandler(svcCtx)},
-		{Method: http.MethodDelete, Path: "/api/nodes/:nodeId/containers/:containerId", Handler: containerRemoveHandler(svcCtx)},
-		{Method: http.MethodGet, Path: "/api/nodes/:nodeId/containers/:containerId/logs", Handler: containerLogsHandler(svcCtx)},
-		{Method: http.MethodGet, Path: "/api/nodes/:nodeId/containers/:containerId/stats", Handler: containerStatsHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/wallet", Handler: walletHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/wallet/recharge", Handler: rechargeHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/wallet/transactions", Handler: transactionsHandler(svcCtx)},
 
-		{Method: http.MethodGet, Path: "/api/nodes/:nodeId/images", Handler: imageListHandler(svcCtx)},
-		{Method: http.MethodPost, Path: "/api/nodes/:nodeId/images/pull", Handler: imagePullHandler(svcCtx)},
-		{Method: http.MethodDelete, Path: "/api/nodes/:nodeId/images", Handler: imageRemoveHandler(svcCtx)},
-
-		{Method: http.MethodGet, Path: "/api/dashboard", Handler: dashboardHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/orders", Handler: orderCreateHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/orders", Handler: orderListHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/orders/:orderId", Handler: orderGetHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/orders/:orderId/start", Handler: orderStartHandler(svcCtx)},
+		{Method: http.MethodPost, Path: "/api/orders/:orderId/stop", Handler: orderStopHandler(svcCtx)},
+		{Method: http.MethodDelete, Path: "/api/orders/:orderId", Handler: orderDeleteHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/orders/:orderId/logs", Handler: orderLogsHandler(svcCtx)},
+		{Method: http.MethodGet, Path: "/api/orders/:orderId/stats", Handler: orderStatsHandler(svcCtx)},
 	}, rest.WithJwt(jwtSecret))
+
+	// ---------- 管理后台 ----------
+	adminRoutes := adminRoutes(svcCtx)
+	for i := range adminRoutes {
+		adminRoutes[i].Handler = requireAdmin(adminRoutes[i].Handler)
+	}
+	server.AddRoutes(adminRoutes, rest.WithJwt(jwtSecret))
 }
 
 // ok / fail 统一输出
@@ -61,6 +67,18 @@ func parse[T any](w http.ResponseWriter, r *http.Request) (*T, bool) {
 		return nil, false
 	}
 	return &req, true
+}
+
+// requireAdmin 在 JWT 之后校验角色,普通用户访问后台返回 403。
+func requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		role, _ := r.Context().Value("role").(string)
+		if role != "admin" {
+			fail(w, errorx.New(errorx.CodeForbidden, "需要管理员权限"))
+			return
+		}
+		next(w, r)
+	}
 }
 
 // ---------- system ----------
@@ -115,12 +133,27 @@ func userInfoHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// ---------- node ----------
-
-func nodeListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func changePasswordHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewNodeLogic(r.Context(), svcCtx)
-		resp, err := l.List()
+		req, okReq := parse[types.ChangePasswordReq](w, r)
+		if !okReq {
+			return
+		}
+		l := logic.NewAuthLogic(r.Context(), svcCtx)
+		if err := l.ChangePassword(req); err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, nil)
+	}
+}
+
+// ---------- GPU 套餐(用户侧) ----------
+
+func planListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		l := logic.NewPlanLogic(r.Context(), svcCtx)
+		resp, err := l.List(false)
 		if err != nil {
 			fail(w, err)
 			return
@@ -129,13 +162,77 @@ func nodeListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func nodeCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func planGetHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.CreateNodeReq](w, r)
+		req, okReq := parse[types.PlanIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewNodeLogic(r.Context(), svcCtx)
+		l := logic.NewPlanLogic(r.Context(), svcCtx)
+		resp, err := l.Get(req.PlanId)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, resp)
+	}
+}
+
+// ---------- 钱包 ----------
+
+func walletHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		l := logic.NewWalletLogic(r.Context(), svcCtx)
+		resp, err := l.Get()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, resp)
+	}
+}
+
+func rechargeHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, okReq := parse[types.RechargeReq](w, r)
+		if !okReq {
+			return
+		}
+		l := logic.NewWalletLogic(r.Context(), svcCtx)
+		resp, err := l.Recharge(req)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, resp)
+	}
+}
+
+func transactionsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, okReq := parse[types.TransactionListReq](w, r)
+		if !okReq {
+			return
+		}
+		l := logic.NewWalletLogic(r.Context(), svcCtx)
+		resp, err := l.Transactions(req.Limit)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		ok(w, resp)
+	}
+}
+
+// ---------- GPU 实例 ----------
+
+func orderCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		req, okReq := parse[types.CreateOrderReq](w, r)
+		if !okReq {
+			return
+		}
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
 		resp, err := l.Create(req)
 		if err != nil {
 			fail(w, err)
@@ -145,14 +242,14 @@ func nodeCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func nodeHealthHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.NodeIDPathReq](w, r)
+		req, okReq := parse[types.OrderListReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewNodeLogic(r.Context(), svcCtx)
-		resp, err := l.Health(req.NodeId)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.List(req)
 		if err != nil {
 			fail(w, err)
 			return
@@ -161,31 +258,14 @@ func nodeHealthHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func nodeDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderGetHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.NodeIDPathReq](w, r)
+		req, okReq := parse[types.OrderIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewNodeLogic(r.Context(), svcCtx)
-		if err := l.Delete(req.NodeId); err != nil {
-			fail(w, err)
-			return
-		}
-		ok(w, nil)
-	}
-}
-
-// ---------- container ----------
-
-func containerListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.ContainerListReq](w, r)
-		if !okReq {
-			return
-		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		resp, err := l.List(req.NodeId, req.All)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Get(req.OrderId)
 		if err != nil {
 			fail(w, err)
 			return
@@ -194,14 +274,14 @@ func containerListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func containerCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderStartHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.CreateContainerReq](w, r)
+		req, okReq := parse[types.OrderIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		resp, err := l.Create(req)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Start(req.OrderId)
 		if err != nil {
 			fail(w, err)
 			return
@@ -210,61 +290,14 @@ func containerCreateHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func containerActionHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderStopHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.ContainerActionReq](w, r)
+		req, okReq := parse[types.OrderIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		msg, err := l.Action(req.NodeId, req.ContainerId, req.Action)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		ok(w, msg)
-	}
-}
-
-func containerRemoveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.RemoveContainerReq](w, r)
-		if !okReq {
-			return
-		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		if err := l.Remove(req.NodeId, req.ContainerId, req.Force); err != nil {
-			fail(w, err)
-			return
-		}
-		ok(w, nil)
-	}
-}
-
-func containerLogsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.ContainerLogsReq](w, r)
-		if !okReq {
-			return
-		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		logs, err := l.Logs(req.NodeId, req.ContainerId, req.Tail, req.Timestamps)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		ok(w, logs)
-	}
-}
-
-func containerStatsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.ContainerStatsReq](w, r)
-		if !okReq {
-			return
-		}
-		l := logic.NewContainerLogic(r.Context(), svcCtx)
-		resp, err := l.Stats(req.NodeId, req.ContainerId)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Stop(req.OrderId)
 		if err != nil {
 			fail(w, err)
 			return
@@ -273,16 +306,14 @@ func containerStatsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-// ---------- image ----------
-
-func imageListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderDeleteHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.NodeIDPathReq](w, r)
+		req, okReq := parse[types.OrderIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewImageLogic(r.Context(), svcCtx)
-		resp, err := l.List(req.NodeId)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Delete(req.OrderId)
 		if err != nil {
 			fail(w, err)
 			return
@@ -291,14 +322,14 @@ func imageListHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func imagePullHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderLogsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.PullImageReq](w, r)
+		req, okReq := parse[types.OrderLogsReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewImageLogic(r.Context(), svcCtx)
-		resp, err := l.Pull(req.NodeId, req.Ref)
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Logs(req.OrderId, req.Tail)
 		if err != nil {
 			fail(w, err)
 			return
@@ -307,27 +338,14 @@ func imagePullHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	}
 }
 
-func imageRemoveHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
+func orderStatsHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		req, okReq := parse[types.RemoveImageReq](w, r)
+		req, okReq := parse[types.OrderIDPathReq](w, r)
 		if !okReq {
 			return
 		}
-		l := logic.NewImageLogic(r.Context(), svcCtx)
-		if err := l.Remove(req.NodeId, req.Ref, req.Force); err != nil {
-			fail(w, err)
-			return
-		}
-		ok(w, nil)
-	}
-}
-
-// ---------- dashboard ----------
-
-func dashboardHandler(svcCtx *svc.ServiceContext) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		l := logic.NewDashboardLogic(r.Context(), svcCtx)
-		resp, err := l.Stats()
+		l := logic.NewOrderLogic(r.Context(), svcCtx)
+		resp, err := l.Stats(req.OrderId)
 		if err != nil {
 			fail(w, err)
 			return

@@ -1,176 +1,233 @@
-# go-docker-manage
+# go-docker-manage · GPU 容器云
 
-基于 **go-zero 微服务 + Nacos** 的 Docker 管理系统。各服务通过官方 Docker SDK 对接 Docker Engine API，开发阶段由 `mock-dockerd` 模拟 Docker daemon。要切到真实 Docker，只需把节点的 Docker API 地址改成真实地址，业务代码不用改。
+[![CI](https://github.com/hequan2017/go-docker-manage/actions/workflows/ci.yml/badge.svg)](https://github.com/hequan2017/go-docker-manage/actions/workflows/ci.yml)
 
-> 当前进度：gateway、user-rpc、node-rpc、container-rpc、image-rpc、mock-dockerd、Web UI（Vue3 + Element Plus）与 Docker Compose 部署脚本均已实现；本地直连模式全链路验证通过。
+基于 **go-zero 微服务 + Nacos + Docker Engine SDK** 的 GPU 容器创建与管理平台。面向两类角色：
 
-## 架构图
+- **普通用户**：注册登录，浏览 GPU 套餐，按小时租用 GPU 容器，启动/停止/查看日志与监控，钱包充值与流水。
+- **管理员**：用户与角色管理、GPU 套餐（SKU）上架/定价/库存、节点与 GPU 资源、全部订单、容器与镜像运维、收入总览。
 
-![go-docker-manage 架构图](docs/architecture.svg)
+前端为 **Vue3 + Vite + Element Plus**，在同一个应用内提供用户工作台与管理后台。Docker Engine 通过官方 SDK 直连；本地开发默认对接仓库自带的 `mock-dockerd`，把节点地址换成真实 `dockerd` 即可上线，业务代码无需修改。
 
-主要流程：
-- 浏览器经 Web UI 把 `/api` 请求交给 gateway，gateway 校验 JWT 后，用 gRPC 调用后面的服务。
-- container-rpc / image-rpc 本身不存数据：每次请求先向 node-rpc 查询目标节点的 Docker API 地址，再用 Docker SDK 直接调用该节点。
-- 节点地址可以指向 `mock-dockerd`（开发用），也可以指向真实的 dockerd。
-- 所有服务启动时把自己注册到 Nacos，并从 Nacos 拉取配置。不配置 Nacos 时，服务之间按 `Endpoints` 直连。
+> 定位：可运行、可演示、可二次开发的开源 GPU 容器云底座。支付为演示用模拟充值，生产环境请接入真实支付与实名/风控。
 
-<details>
-<summary>Mermaid 版本（可编辑源码）</summary>
+## 功能一览
+
+| 模块 | 能力 |
+|---|---|
+| 账号与权限 | 注册 / 登录 / JWT / 修改密码；`user` 与 `admin` 两种角色；管理员启动时自动创建 |
+| GPU 市场 | GPU 型号、卡数、CPU、内存、镜像、按小时价格、库存、所属节点；库存原子扣减 |
+| GPU 实例 | 创建即启动容器（NVIDIA DeviceRequests + nvidia runtime）、启动/停止/释放、日志、CPU/内存/网络监控 |
+| 计费钱包 | 预扣 1 小时、按秒累计、释放时向上取整按小时多退少补；充值、流水、管理员调账 |
+| 管理后台 | 用户管理、节点与 GPU 资源、套餐 CRUD/上下架、订单筛选与强制释放、容器/镜像运维、收入指标 |
+| 基础设施 | go-zero gRPC、Nacos 注册/配置、SQLite 私有库、Docker Compose、Nginx 前端 |
+
+## 架构
+
+![架构图](docs/architecture.svg)
 
 ```mermaid
 flowchart TB
     browser([浏览器])
 
-    web["web（规划中）<br/>nginx + Vue3 + Element Plus<br/>:80"]
-    gateway["gateway<br/>go-zero REST + JWT 鉴权<br/>:8888"]
+    web["web :8180<br/>Vue3 + Element Plus<br/>用户工作台 + 管理后台"]
+    gateway["gateway :8888<br/>go-zero REST + JWT + RBAC"]
 
-    nacos[("Nacos<br/>注册中心 + 配置中心<br/>:8848")]
+    nacos[("Nacos :8848<br/>注册中心 + 配置中心")]
 
     subgraph rpc [gRPC 微服务]
-        user["user-rpc :9000<br/>注册 / 登录 / 用户信息"]
-        node["node-rpc :9001<br/>节点 CRUD / 健康检查"]
-        container["container-rpc :9002<br/>容器列表 / 启停 / 创建 / 日志 / stats"]
+        user["user-rpc :9000<br/>账号 / 角色 / 管理"]
+        node["node-rpc :9001<br/>节点 / GPU 资源 / 健康检查"]
+        container["container-rpc :9002<br/>容器生命周期"]
         image["image-rpc :9003<br/>镜像列表 / 拉取 / 删除"]
+        order["order-rpc :9004<br/>套餐 / 钱包 / 订单计费"]
     end
 
-    userdb[("SQLite<br/>user.db")]
-    nodedb[("SQLite<br/>node.db")]
+    userdb[("user.db")]
+    nodedb[("node.db")]
+    orderdb[("order.db")]
 
     subgraph engine [Docker Engine API]
-        mock["mock-dockerd :2375<br/>Docker API 模拟器"]
-        real["真实 dockerd<br/>tcp://host:2375"]
+        mock["mock-dockerd :2375<br/>开发模拟器"]
+        real["真实 dockerd + NVIDIA<br/>tcp://host:2375"]
     end
 
-    browser -->|HTTP| web
-    web -->|/api 代理| gateway
+    browser --> web --> gateway
     gateway -->|gRPC| user
     gateway -->|gRPC| node
     gateway -->|gRPC| container
     gateway -->|gRPC| image
+    gateway -->|gRPC| order
 
     user --- userdb
     node --- nodedb
+    order --- orderdb
 
-    container -->|GetNode 查 DockerApiUrl| node
-    image -->|GetNode 查 DockerApiUrl| node
+    container -->|查节点 Docker 地址| node
+    image --> node
     container -->|Docker SDK| mock
-    image -->|Docker SDK| mock
-    container -.->|改节点地址即可切换| real
-    node -->|"GET /_ping 健康检查"| mock
+    image --> mock
+    mock -.->|改节点地址即可切换| real
+    node -->|/_ping| mock
 
-    user -.->|注册 / 拉配置| nacos
-    node -.->|注册 / 拉配置| nacos
-    container -.->|注册 / 发现 nacos://node-rpc| nacos
-    image -.->|注册 / 发现| nacos
-    gateway -.->|服务发现| nacos
-
-    classDef todo stroke-dasharray: 5 5,fill:#f6f6f6,color:#888
-    class web,real todo
+    user -.-> nacos
+    node -.-> nacos
+    container -.-> nacos
+    image -.-> nacos
+    order -.-> nacos
+    gateway -.-> nacos
 ```
 
-</details>
-
-### 调用链路示例：查看某节点的容器列表
+### 下单与计费链路
 
 ```mermaid
 sequenceDiagram
+    participant U as 用户
     participant G as gateway
+    participant O as order-rpc
     participant C as container-rpc
     participant N as node-rpc
-    participant D as mock-dockerd / dockerd
-    G->>C: ListContainers(node_id)
-    C->>N: GetNode(id)
-    N-->>C: NodeInfo{DockerApiUrl}
-    C->>D: GET /v1.4x/containers/json（Docker SDK）
-    D-->>C: 容器列表
-    C-->>G: ListContainersReply
+    participant D as dockerd
+
+    U->>G: POST /api/orders {planId, name}
+    G->>O: CreateOrder（校验库存/余额，预扣 1 小时）
+    O-->>G: order(provisioning)
+    G->>C: CreateContainer(cpu/mem/gpu/labels)
+    C->>N: GetNode(nodeId)
+    N-->>C: dockerApiUrl
+    C->>D: ContainerCreate + ContainerStart
+    D-->>C: containerId
+    C-->>G: containerId
+    G->>O: MarkOrderRunning
+    O-->>G: order(running)
+    G-->>U: 实例运行中
+
+    U->>G: DELETE /api/orders/:id
+    G->>O: DeleteOrder（按使用秒数结算，多退少补）
+    O-->>G: closed + refund/extra
+    G->>D: 删除容器
 ```
 
 ## 目录结构
 
 ```
 app/
-  user/rpc/        用户服务（SQLite，bcrypt 密码）
-  node/rpc/        节点服务（SQLite，/_ping 健康检查）
-  container/rpc/   容器服务（无状态，实时查 Docker API）
-  image/rpc/       镜像服务（列表 / 拉取 / 删除）
-  gateway/         API 网关（REST + JWT，HTTP → gRPC）
+  user/rpc/        用户与角色服务（SQLite + bcrypt，启动自动确保管理员）
+  node/rpc/        节点服务（Docker 地址、GPU 型号/数量、/_ping 健康检查）
+  container/rpc/   容器服务（CPU/内存/GPU DeviceRequests/日志/stats）
+  image/rpc/       镜像服务
+  order/rpc/       GPU 套餐、钱包、订单与计费（SQLite）
+  gateway/         REST API、JWT、RBAC、下单编排
 pkg/
-  nacosx/          go-zero ⇄ Nacos 适配：服务注册、nacos:// gRPC resolver、配置中心拉取
-  dockerx/         Docker SDK 客户端（按地址缓存复用）
-  errorx/          统一业务错误码
-  zrpcx/           zrpc 客户端构造：启用 Nacos 走服务发现，否则直连
-examples/greeter/  最小 zrpc 微服务示例（服务端 + 客户端）
-docs/              架构图（architecture.svg）
-mock-dockerd/      Docker Engine API 模拟器（容器/镜像/日志/stats，可持久化为 JSON）
-web/               管理界面（Vue3 + Element Plus：仪表盘/节点/容器/镜像）
-deploy/            Dockerfile×3、nginx.conf、docker-compose.yml、nacos-init 配置导入
-scripts/           deploy.sh 一键部署、bootstrap-api.sh 初始化（建号/建节点）
+  nacosx/          go-zero 与 Nacos 适配
+  dockerx/         Docker SDK 客户端
+  errorx/          统一错误码
+  zrpcx/           zrpc 客户端构造
+mock-dockerd/      Docker Engine API 模拟器（支持 GPU/CPU/内存字段）
+web/               Vue3 用户工作台 + 管理后台
+deploy/            Compose、Dockerfile、Nginx、Nacos 配置导入
+scripts/           deploy.sh 部署、bootstrap-api.sh 初始化演示数据
+docs/              API 契约、架构图
 ```
 
-## 快速开始
+## 快速开始（本地直连，无需 Nacos）
+
+环境：Go 1.26+、Node.js 20+。
 
 ```bash
-go mod tidy          # 首次构建前执行，补齐依赖
 go build ./...
 go test ./...
 
-# 1. 启动模拟 Docker daemon
-go run ./mock-dockerd -addr :2375 -data state.json
+# 1. 模拟 Docker daemon
+go run ./mock-dockerd -addr :2375
 
-# 2. 启动各服务（配置路径是相对路径，需在服务目录内运行）
-cd app/user/rpc      && go run . -f etc/user.yaml
-cd app/node/rpc      && go run . -f etc/node.yaml
-cd app/container/rpc && go run . -f etc/container.yaml
-cd app/image/rpc     && go run . -f etc/image.yaml
-cd app/gateway       && go run . -f etc/gateway.yaml   # HTTP :8888
+# 2. 各微服务（分别在独立终端执行；配置里的 Endpoints 默认直连 127.0.0.1）
+(cd app/user/rpc      && go run . -f etc/user.yaml)
+(cd app/node/rpc      && go run . -f etc/node.yaml)
+(cd app/container/rpc && go run . -f etc/container.yaml)
+(cd app/image/rpc     && go run . -f etc/image.yaml)
+(cd app/order/rpc     && go run . -f etc/order.yaml)
+(cd app/gateway       && go run . -f etc/gateway.yaml)   # REST :8888
+
+# 3. 初始化管理员、演示用户、mock 节点与 GPU 套餐
+GATEWAY=http://127.0.0.1:8888 \
+NODE_HOST=127.0.0.1 NODE_DOCKER_URL=tcp://127.0.0.1:2375 \
+bash scripts/bootstrap-api.sh
+
+# 4. 前端（开发模式，/api 代理到 :8888）
+cd web && npm install && npm run dev   # http://127.0.0.1:5173
 ```
 
-网关主要接口（除注册 / 登录 / health 外都需要 `Authorization: Bearer <token>`）：
+演示账号：
 
-| 接口 | 说明 |
+- 管理员：`admin / admin123`
+- 普通用户：`demo / demo123`，初始余额 ¥200
+- 演示套餐：RTX 4090 单卡（¥5/小时）、A100 80G 双卡（¥24/小时）
+
+首次创建实例时，mock 节点已预置 PyTorch CUDA 镜像；真实节点需要管理员先在「镜像管理」拉取镜像，或保证节点可访问镜像仓库。
+
+## 页面
+
+- `/login`：登录 / 注册
+- 用户端：`/market` GPU 市场、`/instances` 我的实例、`/wallet` 钱包与流水
+- 管理端：`/admin/dashboard` 总览、`/admin/users` 用户、`/admin/nodes` 节点、`/admin/plans` GPU 套餐、`/admin/orders` 订单、`/admin/containers` 容器、`/admin/images` 镜像
+
+## API
+
+完整契约见 [docs/API.md](docs/API.md)。除公开接口外均需 `Authorization: Bearer <token>`；管理端接口为 `/api/admin/**`，由网关校验 `role=admin`。
+
+| 分类 | 代表接口 |
 |---|---|
-| `POST /api/auth/register`、`POST /api/auth/login` | 注册 / 登录（返回 JWT） |
-| `GET/POST /api/nodes`、`DELETE /api/nodes/:nodeId`、`POST /api/nodes/:nodeId/health` | 节点管理 |
-| `/api/nodes/:nodeId/containers[/:containerId[/:action\|/logs\|/stats]]` | 容器管理 |
-| `/api/nodes/:nodeId/images`、`POST /api/nodes/:nodeId/images/pull` | 镜像管理 |
-| `GET /api/dashboard` | 节点 / 容器 / 镜像统计 |
+| 认证 | `POST /api/auth/register`、`POST /api/auth/login` |
+| 市场 | `GET /api/plans`、`GET /api/plans/:planId` |
+| 钱包 | `GET /api/wallet`、`POST /api/wallet/recharge`、`GET /api/wallet/transactions` |
+| 实例 | `POST/GET /api/orders`、`POST /api/orders/:id/start`、`POST /api/orders/:id/stop`、`DELETE /api/orders/:id`、`logs`、`stats` |
+| 后台 | `/api/admin/dashboard`、`/api/admin/users`、`/api/admin/plans`、`/api/admin/orders`、`/api/admin/nodes` |
 
-mock-dockerd 兼容 docker CLI，可以直接用来验证：`docker -H tcp://127.0.0.1:2375 ps -a`。
+## 计费模型
 
-前端开发模式：`cd web && npm install && npm run dev`（:5173，`/api` 代理到本地 gateway）。
+1. 创建实例时按套餐 `pricePerHourCents` **预扣 1 小时**，并原子占用 1 份库存。
+2. 实例运行期间按秒累计；**停止期间不计费**，可随时再启动。
+3. 释放时按 `ceil(使用秒数 / 3600)` 向上取整（最低 1 小时）计算最终费用：
+   - 最终费用大于预扣：从余额补扣，余额不足时拒绝释放并提示充值；
+   - 最终费用小于预扣：差额退回钱包；
+   - 管理员强制释放时忽略余额不足，尽力扣款并记录少扣金额。
+4. 容器创建失败（镜像缺失、节点不可达等）会自动回滚订单、退款并归还库存。
 
-## 部署到 192.168.112.138（Docker Compose）
+金额全链路使用 **分**（int64），避免浮点误差。
+
+## 部署（Docker Compose）
 
 ```bash
-bash scripts/deploy.sh     # rsync 源码 → 服务器 compose build/up → 自动初始化
+# 默认部署到 root@192.168.112.138，可传参覆盖
+bash scripts/deploy.sh root@your-server
 ```
 
-启动内容：Nacos（standalone，derby 内嵌存储）+ nacos-init（向配置中心导入 5 个 dataId）+
-mock-dockerd + 4 个 rpc 服务 + gateway + web，SQLite / Nacos / mock 状态均挂 Docker volume。
+启动内容：Nacos（standalone）+ nacos-init（导入 6 个 dataId）+ mock-dockerd + 5 个 rpc 服务 + gateway + web（Nginx，:8180）。SQLite、Nacos、mock 状态均挂 Docker volume。初始化脚本会自动创建管理员、demo 用户、mock 节点和两个 GPU 套餐。
 
-- Web UI：<http://192.168.112.138/>（admin / admin123，首次部署脚本会自动创建）
-- API：<http://192.168.112.138:8888/api/health>
-- Nacos 控制台：<http://192.168.112.138:8848/nacos>（nacos/nacos）
+- Web：`http://<server>:8180/`
+- API：`http://<server>:8888/api/health`
+- Nacos 控制台：`http://<server>:8848/nacos`（nacos/nacos）
 
-容器部署时通过环境变量 `GDM_NACOS_HOST=nacos` 注入注册中心地址；服务启动时先从配置中心
-拉取同名 dataId（`deploy/nacos-init/configs/`），拉不到则用镜像内的本地配置。
+生产化清单：
 
-## 配置与 Nacos
+- 修改 gateway 的 `Auth.AccessSecret` 与 user-rpc 的 `BootstrapAdmin.Password`（本地 yaml 与 `deploy/nacos-init/configs/` 两处）。
+- 将 `/api/wallet/recharge` 替换为真实支付回调；补充实名、发票、退款与对账。
+- 节点接入真实 GPU 机器：安装 NVIDIA Driver + nvidia-container-toolkit，Docker 配置 `nvidia` runtime，在后台把节点 Docker API 地址改为 `tcp://host:2375` 或挂载 unix socket。
+- 多副本部署时 SQLite 需替换为 PostgreSQL/MySQL，并把余额扣减改为行锁/乐观锁。
 
-- 本地的 `etc/<服务>.yaml` 只放启动信息（Name、ListenOn、Nacos 地址）。
-- `Nacos.Host` 为空（默认）时不使用 Nacos，服务之间按 `Endpoints` 直连，适合本地调试。
-- `Nacos.Host` 填上地址后：
-  - 启动时从配置中心拉取与服务同名的 dataId（如 `node-rpc`），覆盖本地配置；
-  - 服务实例自动注册到 Nacos；
-  - 客户端用 `nacos://<服务名>` 做服务发现。
-
-## 重新生成 protobuf 代码
-
-在仓库根目录执行。需要 [protoc](https://github.com/protocolbuffers/protobuf/releases)（本地放在 `.tools/`，该目录不提交）以及插件 `go install google.golang.org/protobuf/cmd/protoc-gen-go@latest` 和 `google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest`：
+## 开发与测试
 
 ```bash
-PATH="$HOME/go/bin:$PATH" .tools/bin/protoc.exe -I app/<svc>/rpc -I .tools/include \
+go test ./...                  # 全部单测（含订单计费、权限、Docker 模拟器兼容性）
+go vet ./...
+cd web && npm run build        # 前端构建
+```
+
+重新生成 protobuf（protoc + protoc-gen-go + protoc-gen-go-grpc）：
+
+```bash
+PATH="$HOME/go/bin:$PATH" .tools/bin/protoc -I app/<svc>/rpc -I .tools/include \
   --go_out=. --go_opt=module=github.com/hequan2017/go-docker-manage \
   --go-grpc_out=. --go-grpc_opt=module=github.com/hequan2017/go-docker-manage \
   app/<svc>/rpc/<svc>.proto

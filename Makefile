@@ -7,6 +7,7 @@ build:
 	go build -o bin/node-rpc.exe ./app/node/rpc
 	go build -o bin/container-rpc.exe ./app/container/rpc
 	go build -o bin/image-rpc.exe ./app/image/rpc
+	go build -o bin/order-rpc.exe ./app/order/rpc
 	go build -o bin/gateway.exe ./app/gateway
 
 test:
@@ -21,6 +22,7 @@ local-up:
 	@echo "  node-rpc:      (cd app/node/rpc && ../../bin/node-rpc.exe -f etc/node.yaml)"
 	@echo "  container-rpc: (cd app/container/rpc && ../../bin/container-rpc.exe -f etc/container.yaml)"
 	@echo "  image-rpc:     (cd app/image/rpc && ../../bin/image-rpc.exe -f etc/image.yaml)"
+	@echo "  order-rpc:     (cd app/order/rpc && ../../bin/order-rpc.exe -f etc/order.yaml)"
 	@echo "  gateway:       (cd app/gateway && ../bin/gateway.exe -f etc/gateway.yaml)"
 
 web:

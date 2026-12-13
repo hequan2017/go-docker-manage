@@ -1,0 +1,11 @@
+# dataId: order-rpc.yaml —— 由配置中心下发
+Name: order-rpc
+ListenOn: 0.0.0.0:9004
+
+Nacos:
+  Host: nacos
+  Port: 8848
+  Group: DEFAULT_GROUP
+
+DB:
+  Path: data/order.db

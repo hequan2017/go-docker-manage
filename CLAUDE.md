@@ -1,84 +1,142 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 ## Project
 
-Docker management system built as go-zero gRPC microservices with Nacos (service registry + config center). Docker Engine is reached via the official Docker SDK; during development it points at `mock-dockerd`, a Docker Engine API simulator. Switching to a real daemon is purely a data change (a node's Docker API URL), not a code change.
+GPU 容器云平台：go-zero gRPC 微服务 + Nacos + Docker Engine SDK，前端为 Vue3 用户工作台与管理后台。普通用户注册后购买 GPU 套餐、按小时租用 GPU 容器；管理员管理用户、节点、GPU 套餐、订单、容器与镜像。
 
-Planned but not yet built: a Vue3 `web/` UI (nginx, proxies `/api` to the gateway), `deploy/` (docker-compose with Nacos standalone, multi-stage Dockerfiles, nacos-init scripts that import each service's dataId), and `scripts/deploy.sh`. The repo uses a **single root `go.mod`** (`github.com/hequan2017/go-docker-manage`), not a `go.work`. Code comments and user-facing messages are in Chinese; keep that style.
+Docker Engine 通过官方 Docker SDK 访问；开发默认指向 `mock-dockerd`（支持 CPU/内存/GPU DeviceRequests 字段）。切换真实 GPU 节点只需改节点的 Docker API 地址，不需要改代码。
 
-`examples/greeter/` is a minimal standalone zrpc server/client used as a teaching example. It is not part of the system.
+代码注释与用户提示使用中文。仓库使用**单一根 `go.mod`**（`github.com/hequan2017/go-docker-manage`），不是 go.work。
+
+已完成：5 个 gRPC 服务、gateway、mock-dockerd、Vue3 双端、Compose 部署、API 文档、计费与权限测试。
 
 ## Commands
 
 ```bash
 go build ./...
 go test ./...
-go test ./mock-dockerd -run TestContainerLifecycle -v   # single test
+go test ./app/order/rpc/internal/logic -v     # 计费/订单单测
+go test ./mock-dockerd -run TestCreateGPUContainer -v
 go vet ./...
-~/go/bin/staticcheck.exe ./...                # staticcheck is installed locally
+~/go/bin/staticcheck ./...                     # macOS 本地已安装
 
-# Run a service: the -f default is relative (etc/<svc>.yaml), so run it from the service dir
-cd app/node/rpc && go run . -f etc/node.yaml
-go run ./mock-dockerd -addr :2375 -data state.json   # -data empty = in-memory only
+# 运行单个服务(配置默认 -f 相对路径,需在服务目录执行)
+cd app/order/rpc && go run . -f etc/order.yaml
+cd app/gateway  && go run . -f etc/gateway.yaml
+go run ./mock-dockerd -addr :2375 -data state.json
+
+# 前端
+cd web && npm install && npm run dev
+cd web && npm run build
 ```
 
-Regenerate protobuf code from the repo root. `protoc` is kept locally in `.tools/bin/` (gitignored, so it may be missing on a fresh clone) and the plugins in `~/go/bin`. This command reproduces the committed `pb/` files byte-for-byte:
+重新生成 protobuf（protoc 在 `.tools/bin/`，gitignored；插件在 `~/go/bin`）：
 
 ```bash
-PATH="$HOME/go/bin:$PATH" .tools/bin/protoc.exe -I app/<svc>/rpc -I .tools/include \
+PATH="$HOME/go/bin:$PATH" .tools/bin/protoc -I app/<svc>/rpc -I .tools/include \
   --go_out=. --go_opt=module=github.com/hequan2017/go-docker-manage \
   --go-grpc_out=. --go-grpc_opt=module=github.com/hequan2017/go-docker-manage \
   app/<svc>/rpc/<svc>.proto
 ```
 
-goctl is not installed. Service skeletons follow the goctl layout (`internal/{config,logic,server,svc}`), but they are written by hand.
-
 ## Architecture
 
 ```
-gateway :8888 (REST, JWT) ──gRPC──▶ user-rpc :9000  (SQLite)
-                                 node-rpc :9001  (SQLite; node CRUD + /_ping health check)
-                                 container-rpc :9002 ─┐ stateless: look up node via node-rpc,
-                                 image-rpc :9003 ─────┘ then call Docker SDK at node.DockerApiUrl
-                                                          └─▶ mock-dockerd :2375 (or real dockerd)
+web(Vue3) -> gateway :8888 (REST + JWT + RBAC)
+  -> user-rpc :9000      SQLite user.db  账号/角色/用户管理；启动确保 admin 存在
+  -> node-rpc :9001      SQLite node.db  节点 CRUD/GPU 型号数量/_ping 健康检查
+  -> container-rpc :9002 无状态，查 node 后调用 Docker SDK（CPU/内存/GPU/日志/stats）
+  -> image-rpc :9003     无状态，查 node 后调用 Docker SDK
+  -> order-rpc :9004     SQLite order.db GPU 套餐/钱包/订单/计费
+
+container-rpc / image-rpc -> node-rpc GetNode -> Docker SDK -> mock-dockerd 或真实 dockerd
 ```
 
-### Nacos integration (`pkg/nacosx`) and the "Nacos optional" pattern
-Each service's `main.go` repeats the same bootstrap. Follow it for new services:
-1. `conf.MustLoad` the local `etc/<svc>.yaml`. It holds only bootstrap info (Name, ListenOn, Nacos address). Then `c.Nacos.OverrideFromEnv()` lets container deployments inject the Nacos address through environment variables.
-2. `nacosx.MustLoadRemote(c.Nacos, c.Name, &c)` pulls the Nacos config dataId named after the service (`node-rpc`, etc.) and overlays it on the local config.
-3. After `zrpc.MustNewServer`, call `deregister := nacosx.MustRegister(c.Nacos, c.Name, c.ListenOn)` and `defer deregister()`. It is a no-op when Nacos is disabled.
+完整图见 `docs/architecture.svg`，接口契约见 `docs/API.md`。
 
-`nacosx.Config.Empty()` (Host == "") turns all Nacos features off. The local yaml files ship with `Host: ""`, so services run standalone on direct endpoints by default.
+### Nacos optional pattern
 
-Upstream clients are built with `pkg/zrpcx.NewClient(upstream, nacosCfg)`. With Nacos enabled it registers the `nacos://` resolver once and dials `Target: nacos://<service-name>`; otherwise it dials `Endpoints`. Each upstream is configured as a `zrpcx.Upstream` block in yaml (see `app/gateway/etc/gateway.yaml`). The resolver is hand-written against nacos-sdk-go/v2. It does not use the zeromicro/x adapters.
+每个服务 `main.go` 的固定启动顺序：
 
-### Docker access
-- `pkg/dockerx.New(addr)` returns a Docker SDK client cached per address, with API version negotiation.
-- container/image logic gets its Docker client through `app/node/rpc/nodeclient.Docker(ctx, nodeCli, nodeId)`. That helper queries node-rpc, then builds the client. A missing node becomes `NotFound`; node-rpc outages keep their own code (`Unavailable`, etc.), so they are not reported as "node not found".
-- Convert Docker SDK errors with `dockerx.ToStatus(err)`. The SDK wraps daemon errors, so always classify them with `errdefs.IsNotFound`/`IsConflict`/..., never with type assertions on the outer error or with message string matching.
-- `ImagePull` returns HTTP 200 even when the pull fails. The failure arrives as an `{"error": ...}` message inside the progress stream, so the stream must be checked.
-- The node health check uses the SDK's `Ping`/`ServerVersion`, so both `tcp://` and `unix://` addresses work. The Windows build of the Docker SDK does not support `unix://`, so that test is skipped on Windows. Run it on Linux/WSL by cross-compiling the test binary (`GOOS=linux go test -c`).
-- RPC services return gRPC `status` codes. The gateway (`app/gateway/gateway.go`) maps them, plus `errorx.StatusError`, to `{code, msg}` JSON bodies with an HTTP status derived from the `pkg/errorx` business codes.
+1. `conf.MustLoad` 本地 `etc/<svc>.yaml`；
+2. `c.Nacos.OverrideFromEnv()`（容器环境变量注入）；
+3. `nacosx.MustLoadRemote(c.Nacos, c.Name, &c)` 覆盖远程 dataId；
+4. `zrpc.MustNewServer` 后 `nacosx.MustRegister` 并 defer 注销。
 
-### Testing helpers
-- `pkg/dockerx/dockertest.NewServer(t, routes)` starts a minimal fake Docker API. `/_ping` is built in, routes are keyed by `"METHOD /path"` without the version prefix, and unmatched requests get a Docker-style 404.
-- `app/node/rpc/nodeclient/nodetest` provides a fake `NodeClient`. `nodetest.At(addr)` returns node 1 pointing at `addr`; set `Err` to simulate node-rpc failures.
-- Fake gRPC clients embed the generated client interface and override only the methods the test needs (see `app/gateway/internal/logic/dashboard_test.go`).
-- Logic tests for user-rpc and node-rpc use a real SQLite file under `t.TempDir()`. Close `DB.DB()` in a `t.Cleanup`, otherwise Windows cannot delete the locked file.
-- go-zero's JWT middleware parses tokens with `jwt.WithJSONNumber()`, so numeric claims read from `ctx` (for example `uid`) are `json.Number`, not `float64`.
+`Nacos.Host == ""` 时全部 Nacos 功能关闭，服务按 `Endpoints` 直连。上游客户端统一用 `pkg/zrpcx.NewClient(upstream, nacosCfg)`。gateway 新增下游时需同步：
 
-### Gateway (`app/gateway`)
-go-zero `rest` server. Routes are registered by hand in `internal/handler/handlers.go`, not generated from a `.api` file. `/api/health` and `/api/auth/*` are public; everything else is behind JWT (`Auth.AccessSecret`). Resources are nested by node: `/api/nodes/:nodeId/containers/...` and `/api/nodes/:nodeId/images/...`. `/api/dashboard` aggregates counts across services. It queries every node's containers and images concurrently (`mr.FinishVoid`), and a failing node only sets that node's `error` field.
+- `app/gateway/internal/config/config.go` 的 `Upstreams`
+- `app/gateway/internal/svc/servicecontext.go`
+- `app/gateway/etc/gateway.yaml`
+- `deploy/nacos-init/configs/gateway.yaml`
 
-### mock-dockerd (`package main`, stdlib `net/http` only)
-- `router.go` strips the `/vX.Y/` version prefix the SDK adds, then dispatches by hand on `/containers/{id}/{action}` and `/images/{name}`.
-- Errors must use the Docker format `{"message": ...}`. The SDK maps status codes to `errdefs` from it.
-- State lives in an in-memory `store`, guarded by `s.mu`. Methods ending in `Locked` expect the caller to hold the lock.
-- `seed.go` provides preset containers/images. `persist.go` writes a JSON snapshot (logs are not persisted). `logs.go` emits Docker's 8-byte multiplexed stream format, so `stdcopy` works.
-- `server_test.go` runs the real Docker SDK against `httptest` to prove compatibility. Add a test like these whenever you add an endpoint.
+### Authentication / RBAC
+
+- user-rpc 启动时 `ensureBootstrapAdmin`：admin 不存在则创建；已存在只提升 `role=admin`、`status=active`，**不覆盖密码**。配置在 `BootstrapAdmin`。
+- 登录 JWT claims 包含 `uid/username/nickname/role/status`。gateway `roleFromCtx` 读角色；`requireAdmin` 包裹全部 `/api/admin/**`（handler 层）。
+- 旧令牌没有 role 时按 user 处理，管理员升级后需重新登录。
+- 用户被禁用后，已有 JWT 在过期前仍可访问普通接口；`/api/user/info` 会拒绝。生产可加网关侧状态校验。
+- 管理端禁止修改自己的角色/状态（避免误锁后台），且 user-rpc 禁止降级/禁用最后一个可用管理员。
+
+### Order / billing invariants（重要）
+
+- 金额全部用 **分**（int64），不要引入浮点金额。
+- 下单：事务内 `UPDATE gpu_plans SET stock=stock-1 WHERE stock>0` + 钱包扣预扣 1 小时 + 创建 `provisioning` 订单 + 流水；失败全部回滚。
+- gateway 编排顺序：order-rpc `CreateOrder` → container-rpc 创建并启动容器 → order-rpc `MarkOrderRunning`。任何容器步骤失败必须 `FailOrder`（退款+还库存）并清理容器。
+- 停止只累计 `used_seconds`，不结算；启动继续累计。释放时 `ceil(used/3600)`，最低 1 小时，多退少补；补扣余额不足默认拒绝释放（409），管理员 force 可少扣。
+- 释放顺序：order-rpc 先结算并关闭订单，再删除容器；删除失败只记录 warning，避免钱已退而订单未关。
+- 订单保存套餐快照，改价/删套餐不影响历史订单。
+- 订单归属校验在 order-rpc（`user_id`），gateway 把用户订单的日志/监控代理到容器服务前也必须先 `GetOrder`。
+
+### Docker access / GPU
+
+- `pkg/dockerx.New(addr)` 按地址缓存 SDK client，自动协商 API 版本。
+- container/image 通过 `nodeclient.Docker(ctx, nodeCli, nodeId)` 查节点并建 client。
+- `CreateContainerReq` 扩展了 `cpu_cores`、`memory_mb`、`gpu_count`、`gpu_type`、`runtime`、`labels`；GPU 使用 `container.DeviceRequests`，默认 runtime `nvidia` 并补 `NVIDIA_VISIBLE_DEVICES` / `NVIDIA_DRIVER_CAPABILITIES`。
+- 真实 GPU 节点需要 NVIDIA Driver + nvidia-container-toolkit，Docker 配置 `nvidia` runtime。
+- 错误统一 `dockerx.ToStatus`；用 `errdefs.IsNotFound/IsConflict/...` 分类，不要匹配字符串。
+- `ImagePull` 即使拉取失败也可能返回 HTTP 200，必须检查流内 `{"error": ...}`。
+- mock-dockerd 的 `createBody` 直接解码 HostConfig 顶层字段（Docker SDK 的 `Resources` 是内嵌结构，JSON 是扁平的），包含 `NanoCpus`、`Memory`、`DeviceRequests`、`Runtime`。
+
+### Gateway
+
+- 路由手写在 `app/gateway/internal/handler/handlers.go`（用户/公开）和 `handlers_admin.go`（后台），不是 `.api` 生成。
+- 用户接口：`/api/user/*`、`/api/plans*`、`/api/wallet*`、`/api/orders*`。
+- 管理接口：`/api/admin/{dashboard,users,plans,orders,nodes,containers,images}`。旧的 `/api/nodes` 用户路由已移除，避免普通用户直接操作 Docker。
+- 响应统一 `{code,msg,data}`；`errorx.CodeForbidden` → 403，gRPC `PermissionDenied` → 403。
+- `DashboardLogic` 并发聚合节点容器/镜像，并调用 user-rpc/order-rpc 获取用户数、订单、收入；单节点失败只标该节点 error。
 
 ### Persistence
-user-rpc and node-rpc each own a private SQLite file (`DB.Path`, default `data/<svc>.db`), opened with GORM + `glebarez/sqlite`. That driver is pure Go (no CGO), which keeps cross-compiling to linux/amd64 simple. Schema is managed with `AutoMigrate` in the service context. Passwords are stored as bcrypt hashes.
+
+- user-rpc / node-rpc / order-rpc 各自持有私有 SQLite（GORM + `glebarez/sqlite`，纯 Go，无 CGO）。
+- AutoMigrate 在各自 `svc.NewServiceContext` 中执行。
+- 用户密码 bcrypt；管理员种子在同一个 context 中创建。
+- 订单/钱包更新使用 GORM 事务；库存使用条件 UPDATE 防止超卖。
+
+### Frontend (`web/`)
+
+- Vue3 `<script setup>` + Element Plus + Pinia + vue-router；无额外 UI 依赖。
+- 角色菜单：普通用户 `/market`、`/instances`、`/wallet`；管理员 `/admin/*`。路由守卫禁止普通用户进入后台。
+- 金额展示用 `cents/100`，保留两位。登录响应 `user.role` 决定默认页。
+- API 封装在 `web/src/api/index.js`，接口契约 docs/API.md。
+
+### Deployment
+
+- `deploy/docker-compose.yml`：Nacos + nacos-init + mock-dockerd + 5 rpc + gateway + web(:8180)；order-rpc 有独立 `order-data` volume。
+- `deploy/Dockerfile.svc` 通用多阶段构建；`SVC` 参数选择服务。
+- `scripts/deploy.sh` rsync + compose；`scripts/bootstrap-api.sh` 幂等创建管理员、demo 用户、mock 节点、两个 GPU 套餐。
+- 本地跑 bootstrap 必须覆盖 `NODE_HOST=127.0.0.1 NODE_DOCKER_URL=tcp://127.0.0.1:2375`，否则节点地址是 Compose 主机名。
+
+### Tests
+
+- order-rpc：真实 SQLite 临时库，覆盖预扣、停止/启动、跨小时结算、退款、库存回滚、最后管理员保护。
+- gateway dashboard 测试使用 fake gRPC clients，必须提供 UserRpc/OrderRpc，否则 nil panic。
+- mock-dockerd 的 `server_test.go` 用真实 Docker SDK 打 httptest；新增 Docker 字段时补兼容性测试。
+- user/node 测试用临时 SQLite，并在 `t.Cleanup` 关闭 `DB.DB()`（Windows 文件锁）。
+
+### Gotchas
+
+- go-zero JWT 用 `jwt.WithJSONNumber()`，数字 claim 是 `json.Number`。
+- go-zero `httpx.Parse` 要求非 optional 字段存在；前端请求必须带 `Content-Type: application/json`。
+- `go build ./mock-dockerd` 在仓库根目录会与同名目录冲突，用 `go build -o /tmp/mock-dockerd ./mock-dockerd`。
+- mock-dockerd 新建容器会写启动日志；seed 镜像数量在测试里硬编码，新增 seed 时同步改 `TestImageLifecycle`。

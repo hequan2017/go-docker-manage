@@ -25,3 +25,6 @@ Upstreams:
   ImageRpc:
     Target: nacos://image-rpc
     Timeout: 30000
+  OrderRpc:
+    Target: nacos://order-rpc
+    Timeout: 8000

@@ -12,6 +12,7 @@ message RegisterReq {
 
 message RegisterReply {
   int64 user_id = 1;
+  string role = 2;
 }
 
 message LoginReq {
@@ -23,6 +24,8 @@ message LoginReply {
   int64 user_id = 1;
   string username = 2;
   string nickname = 3;
+  string role = 4;
+  string status = 5;
 }
 
 message UserInfoReq {
@@ -34,10 +37,65 @@ message UserInfoReply {
   string username = 2;
   string nickname = 3;
   string created_at = 4;
+  string role = 5;
+  string status = 6;
 }
+
+message ListUsersReq {
+  int32 page = 1;
+  int32 page_size = 2;
+  string keyword = 3;
+}
+
+message ListUsersReply {
+  int64 total = 1;
+  repeated UserInfoReply users = 2;
+}
+
+message CreateUserReq {
+  string username = 1;
+  string password = 2;
+  string nickname = 3;
+  string role = 4;
+}
+
+message CreateUserReply {
+  UserInfoReply user = 1;
+}
+
+message UpdateUserReq {
+  int64 user_id = 1;
+  string nickname = 2;
+  string role = 3;
+  string status = 4;
+}
+
+message UpdateUserReply {
+  UserInfoReply user = 1;
+}
+
+message ResetPasswordReq {
+  int64 user_id = 1;
+  string password = 2;
+}
+
+message ResetPasswordReply {}
+
+message ChangePasswordReq {
+  int64 user_id = 1;
+  string old_password = 2;
+  string new_password = 3;
+}
+
+message ChangePasswordReply {}
 
 service User {
   rpc Register(RegisterReq) returns (RegisterReply);
   rpc Login(LoginReq) returns (LoginReply);
   rpc UserInfo(UserInfoReq) returns (UserInfoReply);
+  rpc ListUsers(ListUsersReq) returns (ListUsersReply);
+  rpc CreateUser(CreateUserReq) returns (CreateUserReply);
+  rpc UpdateUser(UpdateUserReq) returns (UpdateUserReply);
+  rpc ResetPassword(ResetPasswordReq) returns (ResetPasswordReply);
+  rpc ChangePassword(ChangePasswordReq) returns (ChangePasswordReply);
 }

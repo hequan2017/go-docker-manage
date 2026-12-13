@@ -1,0 +1,17 @@
+# order-rpc 本地 bootstrap 配置(Nacos 用法同 user-rpc)
+Name: order-rpc
+ListenOn: 0.0.0.0:9004
+
+Nacos:
+  Host: ""
+  Port: 8848
+  NamespaceId: ""
+  Group: DEFAULT_GROUP
+  Username: ""
+  Password: ""
+
+DB:
+  Path: data/order.db
+
+Log:
+  Mode: console

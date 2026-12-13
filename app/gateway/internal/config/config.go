@@ -18,5 +18,6 @@ type Config struct {
 		NodeRpc      zrpcx.Upstream `json:",optional"`
 		ContainerRpc zrpcx.Upstream `json:",optional"`
 		ImageRpc     zrpcx.Upstream `json:",optional"`
+		OrderRpc     zrpcx.Upstream `json:",optional"`
 	} `json:",optional"`
 }

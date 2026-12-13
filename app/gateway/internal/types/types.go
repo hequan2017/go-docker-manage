@@ -26,6 +26,7 @@ type UserBrief struct {
 	UserId   int64  `json:"userId"`
 	Username string `json:"username"`
 	Nickname string `json:"nickname"`
+	Role     string `json:"role"`
 }
 
 type LoginResp struct {
@@ -36,7 +37,13 @@ type LoginResp struct {
 
 type UserInfoResp struct {
 	UserBrief
+	Status    string `json:"status"`
 	CreatedAt string `json:"createdAt"`
+}
+
+type ChangePasswordReq struct {
+	OldPassword string `json:"oldPassword"`
+	NewPassword string `json:"newPassword"`
 }
 
 // ---------- node ----------
@@ -46,6 +53,18 @@ type CreateNodeReq struct {
 	Host         string `json:"host,optional"`
 	DockerApiUrl string `json:"dockerApiUrl"`
 	Description  string `json:"description,optional"`
+	GpuModel     string `json:"gpuModel,optional"`
+	GpuCount     int    `json:"gpuCount,optional"`
+}
+
+type UpdateNodeReq struct {
+	NodeId       int64  `path:"nodeId"`
+	Name         string `json:"name,optional"`
+	Host         string `json:"host,optional"`
+	DockerApiUrl string `json:"dockerApiUrl,optional"`
+	Description  string `json:"description,optional"`
+	GpuModel     string `json:"gpuModel,optional"`
+	GpuCount     int    `json:"gpuCount,optional"`
 }
 
 type Node struct {
@@ -55,6 +74,8 @@ type Node struct {
 	DockerApiUrl string `json:"dockerApiUrl"`
 	Status       string `json:"status"`
 	Description  string `json:"description"`
+	GpuModel     string `json:"gpuModel"`
+	GpuCount     int    `json:"gpuCount"`
 	CreatedAt    string `json:"createdAt"`
 }
 
@@ -66,6 +87,206 @@ type HealthResp struct {
 	Ok            bool   `json:"ok"`
 	Message       string `json:"message"`
 	DockerVersion string `json:"dockerVersion"`
+}
+
+// ---------- GPU 套餐 ----------
+
+type Plan struct {
+	Id                int64  `json:"id"`
+	Name              string `json:"name"`
+	GpuModel          string `json:"gpuModel"`
+	GpuCount          int    `json:"gpuCount"`
+	CpuCores          int    `json:"cpuCores"`
+	MemoryMb          int64  `json:"memoryMb"`
+	PricePerHourCents int64  `json:"pricePerHourCents"`
+	Image             string `json:"image"`
+	Stock             int    `json:"stock"`
+	NodeId            int64  `json:"nodeId"`
+	NodeName          string `json:"nodeName"`
+	Status            string `json:"status"`
+	Description       string `json:"description"`
+	CreatedAt         string `json:"createdAt"`
+}
+
+type CreatePlanReq struct {
+	Name              string `json:"name"`
+	GpuModel          string `json:"gpuModel"`
+	GpuCount          int    `json:"gpuCount"`
+	CpuCores          int    `json:"cpuCores"`
+	MemoryMb          int64  `json:"memoryMb"`
+	PricePerHourCents int64  `json:"pricePerHourCents"`
+	Image             string `json:"image"`
+	Stock             int    `json:"stock"`
+	NodeId            int64  `json:"nodeId"`
+	Status            string `json:"status,optional"`
+	Description       string `json:"description,optional"`
+}
+
+type UpdatePlanReq struct {
+	PlanId            int64  `path:"planId"`
+	Name              string `json:"name"`
+	GpuModel          string `json:"gpuModel"`
+	GpuCount          int    `json:"gpuCount"`
+	CpuCores          int    `json:"cpuCores"`
+	MemoryMb          int64  `json:"memoryMb"`
+	PricePerHourCents int64  `json:"pricePerHourCents"`
+	Image             string `json:"image"`
+	Stock             int    `json:"stock"`
+	NodeId            int64  `json:"nodeId"`
+	Status            string `json:"status,optional"`
+	Description       string `json:"description,optional"`
+}
+
+type PlanIDPathReq struct {
+	PlanId int64 `path:"planId"`
+}
+
+// ---------- 钱包 ----------
+
+type Wallet struct {
+	UserId             int64 `json:"userId"`
+	BalanceCents       int64 `json:"balanceCents"`
+	TotalRechargeCents int64 `json:"totalRechargeCents"`
+	TotalConsumeCents  int64 `json:"totalConsumeCents"`
+}
+
+type RechargeReq struct {
+	AmountCents int64 `json:"amountCents"`
+}
+
+type Transaction struct {
+	Id                int64  `json:"id"`
+	UserId            int64  `json:"userId"`
+	Type              string `json:"type"`
+	AmountCents       int64  `json:"amountCents"`
+	BalanceAfterCents int64  `json:"balanceAfterCents"`
+	Remark            string `json:"remark"`
+	OrderId           int64  `json:"orderId"`
+	CreatedAt         string `json:"createdAt"`
+}
+
+type TransactionListReq struct {
+	Limit int `form:"limit,optional"`
+}
+
+// ---------- GPU 实例订单 ----------
+
+type Order struct {
+	Id                int64  `json:"id"`
+	OrderNo           string `json:"orderNo"`
+	UserId            int64  `json:"userId"`
+	PlanId            int64  `json:"planId"`
+	PlanName          string `json:"planName"`
+	GpuModel          string `json:"gpuModel"`
+	GpuCount          int    `json:"gpuCount"`
+	CpuCores          int    `json:"cpuCores"`
+	MemoryMb          int64  `json:"memoryMb"`
+	PricePerHourCents int64  `json:"pricePerHourCents"`
+	Image             string `json:"image"`
+	NodeId            int64  `json:"nodeId"`
+	NodeName          string `json:"nodeName"`
+	ContainerId       string `json:"containerId"`
+	Name              string `json:"name"`
+	Status            string `json:"status"`
+	PrepaidCents      int64  `json:"prepaidCents"`
+	FinalCents        int64  `json:"finalCents"`
+	UsedSeconds       int64  `json:"usedSeconds"`
+	StartedAt         string `json:"startedAt"`
+	StoppedAt         string `json:"stoppedAt"`
+	CreatedAt         string `json:"createdAt"`
+	LastError         string `json:"lastError,omitempty"`
+}
+
+type CreateOrderReq struct {
+	PlanId int64  `json:"planId"`
+	Name   string `json:"name,optional"`
+}
+
+type OrderIDPathReq struct {
+	OrderId int64 `path:"orderId"`
+}
+
+type OrderLogsReq struct {
+	OrderId int64 `path:"orderId"`
+	Tail    int64 `form:"tail,optional"`
+}
+
+type OrderListReq struct {
+	Status string `form:"status,optional"`
+	Limit  int    `form:"limit,optional"`
+	Offset int    `form:"offset,optional"`
+}
+
+type OrderListResp struct {
+	Total int64   `json:"total"`
+	Items []Order `json:"items"`
+}
+
+type DeleteOrderResp struct {
+	Order       Order  `json:"order"`
+	RefundCents int64  `json:"refundCents"`
+	ExtraCents  int64  `json:"extraCents"`
+	Warning     string `json:"warning,omitempty"`
+}
+
+// ---------- 管理后台:用户 ----------
+
+type ListUsersReq struct {
+	Page     int    `form:"page,optional"`
+	PageSize int    `form:"pageSize,optional"`
+	Keyword  string `form:"keyword,optional"`
+}
+
+type UserItem struct {
+	UserId    int64  `json:"userId"`
+	Username  string `json:"username"`
+	Nickname  string `json:"nickname"`
+	Role      string `json:"role"`
+	Status    string `json:"status"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type ListUsersResp struct {
+	Total int64      `json:"total"`
+	Items []UserItem `json:"items"`
+}
+
+type CreateUserReq struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Nickname string `json:"nickname,optional"`
+	Role     string `json:"role,optional"`
+}
+
+type UpdateUserReq struct {
+	UserId   int64  `path:"userId"`
+	Nickname string `json:"nickname,optional"`
+	Role     string `json:"role,optional"`
+	Status   string `json:"status,optional"`
+}
+
+type UserIDPathReq struct {
+	UserId int64 `path:"userId"`
+}
+
+type ResetPasswordReq struct {
+	UserId   int64  `path:"userId"`
+	Password string `json:"password"`
+}
+
+type AdjustWalletReq struct {
+	UserId      int64  `path:"userId"`
+	AmountCents int64  `json:"amountCents"`
+	Remark      string `json:"remark,optional"`
+}
+
+// ---------- 管理后台:订单 ----------
+
+type AdminOrderListReq struct {
+	Status   string `form:"status,optional"`
+	Keyword  string `form:"keyword,optional"`
+	Page     int    `form:"page,optional"`
+	PageSize int    `form:"pageSize,optional"`
 }
 
 // ---------- container ----------
@@ -174,6 +395,8 @@ type NodeBrief struct {
 	Id         int64  `json:"id"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
+	GpuModel   string `json:"gpuModel"`
+	GpuCount   int    `json:"gpuCount"`
 	Containers int    `json:"containers"`
 	Running    int    `json:"running"`
 	Images     int    `json:"images"`
@@ -181,12 +404,18 @@ type NodeBrief struct {
 }
 
 type DashboardResp struct {
-	NodeTotal        int         `json:"nodeTotal"`
-	NodeHealthy      int         `json:"nodeHealthy"`
-	ContainerTotal   int         `json:"containerTotal"`
-	ContainerRunning int         `json:"containerRunning"`
-	ImageTotal       int         `json:"imageTotal"`
-	Nodes            []NodeBrief `json:"nodes"`
+	UserTotal         int64       `json:"userTotal"`
+	NodeTotal         int         `json:"nodeTotal"`
+	NodeHealthy       int         `json:"nodeHealthy"`
+	PlanTotal         int64       `json:"planTotal"`
+	OrderTotal        int64       `json:"orderTotal"`
+	RunningOrders     int64       `json:"runningOrders"`
+	RevenueCents      int64       `json:"revenueCents"`
+	TodayRevenueCents int64       `json:"todayRevenueCents"`
+	ContainerTotal    int         `json:"containerTotal"`
+	ContainerRunning  int         `json:"containerRunning"`
+	ImageTotal        int         `json:"imageTotal"`
+	Nodes             []NodeBrief `json:"nodes"`
 }
 
 // HumanSize 字节数转可读文本

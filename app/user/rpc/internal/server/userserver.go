@@ -28,3 +28,23 @@ func (s *UserServer) Login(ctx context.Context, in *pb.LoginReq) (*pb.LoginReply
 func (s *UserServer) UserInfo(ctx context.Context, in *pb.UserInfoReq) (*pb.UserInfoReply, error) {
 	return logic.NewUserInfoLogic(ctx, s.svcCtx).UserInfo(in)
 }
+
+func (s *UserServer) ListUsers(ctx context.Context, in *pb.ListUsersReq) (*pb.ListUsersReply, error) {
+	return logic.NewUserLogic(ctx, s.svcCtx).ListUsers(in)
+}
+
+func (s *UserServer) CreateUser(ctx context.Context, in *pb.CreateUserReq) (*pb.CreateUserReply, error) {
+	return logic.NewUserLogic(ctx, s.svcCtx).CreateUser(in)
+}
+
+func (s *UserServer) UpdateUser(ctx context.Context, in *pb.UpdateUserReq) (*pb.UpdateUserReply, error) {
+	return logic.NewUserLogic(ctx, s.svcCtx).UpdateUser(in)
+}
+
+func (s *UserServer) ResetPassword(ctx context.Context, in *pb.ResetPasswordReq) (*pb.ResetPasswordReply, error) {
+	return logic.NewUserLogic(ctx, s.svcCtx).ResetPassword(in)
+}
+
+func (s *UserServer) ChangePassword(ctx context.Context, in *pb.ChangePasswordReq) (*pb.ChangePasswordReply, error) {
+	return logic.NewUserLogic(ctx, s.svcCtx).ChangePassword(in)
+}

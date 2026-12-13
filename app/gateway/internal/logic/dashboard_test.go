@@ -10,6 +10,8 @@ import (
 	"github.com/hequan2017/go-docker-manage/app/gateway/internal/svc"
 	imagepb "github.com/hequan2017/go-docker-manage/app/image/rpc/pb"
 	nodepb "github.com/hequan2017/go-docker-manage/app/node/rpc/pb"
+	orderpb "github.com/hequan2017/go-docker-manage/app/order/rpc/pb"
+	userpb "github.com/hequan2017/go-docker-manage/app/user/rpc/pb"
 	"google.golang.org/grpc"
 )
 
@@ -48,6 +50,22 @@ func (fakeImages) ListImages(context.Context, *imagepb.ListImagesReq, ...grpc.Ca
 	return &imagepb.ListImagesReply{Images: []*imagepb.ImageInfo{{Id: "1"}, {Id: "2"}, {Id: "3"}}}, nil
 }
 
+// fakeUsers / fakeOrders 提供后台商业指标
+type fakeUsers struct{ userpb.UserClient }
+
+func (fakeUsers) ListUsers(context.Context, *userpb.ListUsersReq, ...grpc.CallOption) (*userpb.ListUsersReply, error) {
+	return &userpb.ListUsersReply{Total: 12}, nil
+}
+
+type fakeOrders struct{ orderpb.OrderClient }
+
+func (fakeOrders) OrderStats(context.Context, *orderpb.OrderStatsReq, ...grpc.CallOption) (*orderpb.OrderStatsReply, error) {
+	return &orderpb.OrderStatsReply{
+		PlanTotal: 4, OrderTotal: 9, RunningOrders: 3,
+		TotalRevenueCents: 25600, TodayRevenueCents: 3200,
+	}, nil
+}
+
 func TestDashboardStats(t *testing.T) {
 	nodes := []*nodepb.NodeInfo{
 		{Id: 1, Name: "n1", Status: "healthy"},
@@ -59,6 +77,8 @@ func TestDashboardStats(t *testing.T) {
 		NodeRpc:      &fakeNodes{nodes: nodes},
 		ContainerRpc: &fakeContainers{failNode: 3},
 		ImageRpc:     fakeImages{},
+		UserRpc:      fakeUsers{},
+		OrderRpc:     fakeOrders{},
 	}
 
 	start := time.Now()
@@ -91,5 +111,11 @@ func TestDashboardStats(t *testing.T) {
 	}
 	if got.Nodes[2].Error == "" {
 		t.Error("node 3 should report container query error")
+	}
+	if got.UserTotal != 12 || got.PlanTotal != 4 || got.OrderTotal != 9 || got.RunningOrders != 3 {
+		t.Errorf("commerce stats = users %d plans %d orders %d running %d", got.UserTotal, got.PlanTotal, got.OrderTotal, got.RunningOrders)
+	}
+	if got.RevenueCents != 25600 || got.TodayRevenueCents != 3200 {
+		t.Errorf("revenue = %d/%d", got.RevenueCents, got.TodayRevenueCents)
 	}
 }

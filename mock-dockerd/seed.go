@@ -24,6 +24,7 @@ func (s *store) seed() {
 		{"busybox:latest", 4, `sh`},
 		{"portainer/portainer-ce:2.21.4", 298, `/portainer`},
 		{"ubuntu:24.04", 78, `/bin/bash`},
+		{"pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime", 6540, `python -c "import torch; print(torch.cuda.is_available())"`},
 	}
 	imgIDs := map[string]string{}
 	for _, im := range images {
@@ -51,10 +52,10 @@ func (s *store) seed() {
 			{IP: "0.0.0.0", PrivatePort: 80, PublicPort: 8080, Type: "tcp"},
 			{IP: "0.0.0.0", PrivatePort: 443, PublicPort: 8443, Type: "tcp"},
 		}, 1.2, 32},
-		{"cache-redis", "redis:7-alpine", stateRunning, 26*time.Hour, []mPort{
+		{"cache-redis", "redis:7-alpine", stateRunning, 26 * time.Hour, []mPort{
 			{IP: "0.0.0.0", PrivatePort: 6379, PublicPort: 6379, Type: "tcp"},
 		}, 0.6, 18},
-		{"db-mysql", "mysql:8.0", stateRunning, 3*24*time.Hour+5*time.Hour, []mPort{
+		{"db-mysql", "mysql:8.0", stateRunning, 3*24*time.Hour + 5*time.Hour, []mPort{
 			{IP: "0.0.0.0", PrivatePort: 3306, PublicPort: 3306, Type: "tcp"},
 		}, 4.8, 412},
 		{"db-postgres", "postgres:16-alpine", stateExited, 40 * time.Minute, []mPort{
@@ -77,18 +78,18 @@ func (s *store) seed() {
 
 	for _, sc := range seedCtrs {
 		c := &mContainer{
-			ID:        newID(),
-			Name:      sc.name,
-			Image:     sc.image,
-			ImageID:   imgIDs[sc.image],
-			Command:   cmdOf(sc.image),
-			Created:   now.Add(-sc.upAgo).Add(-time.Minute * 2),
-			State:     sc.state,
-			Ports:     sc.ports,
-			Env:       []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
-			Labels:    map[string]string{"source": "mock-dockerd"},
-			cpuBase:   sc.cpuBase,
-			memBase:   sc.memMB * 1024 * 1024,
+			ID:      newID(),
+			Name:    sc.name,
+			Image:   sc.image,
+			ImageID: imgIDs[sc.image],
+			Command: cmdOf(sc.image),
+			Created: now.Add(-sc.upAgo).Add(-time.Minute * 2),
+			State:   sc.state,
+			Ports:   sc.ports,
+			Env:     []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
+			Labels:  map[string]string{"source": "mock-dockerd"},
+			cpuBase: sc.cpuBase,
+			memBase: sc.memMB * 1024 * 1024,
 		}
 		switch sc.state {
 		case stateRunning:

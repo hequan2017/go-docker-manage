@@ -63,6 +63,12 @@ message CreateContainerReq {
   string image = 3; // 如 nginx:alpine
   repeated string env = 4;
   repeated PortBinding ports = 5;
+  double cpu_cores = 6;             // 0 = 不限制
+  int64 memory_mb = 7;              // 0 = 不限制
+  int32 gpu_count = 8;              // >0 时申请 NVIDIA GPU
+  string gpu_type = 9;              // 写入标签/环境变量,DeviceRequest 不区分型号
+  string runtime = 10;              // 如 nvidia;为空时按需自动设置
+  map<string, string> labels = 11;  // 资源归属标签
 }
 
 message CreateContainerReply {

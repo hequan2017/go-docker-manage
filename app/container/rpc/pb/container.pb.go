@@ -568,6 +568,12 @@ type CreateContainerReq struct {
 	Image         string                 `protobuf:"bytes,3,opt,name=image,proto3" json:"image,omitempty"` // 如 nginx:alpine
 	Env           []string               `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty"`
 	Ports         []*PortBinding         `protobuf:"bytes,5,rep,name=ports,proto3" json:"ports,omitempty"`
+	CpuCores      float64                `protobuf:"fixed64,6,opt,name=cpu_cores,json=cpuCores,proto3" json:"cpu_cores,omitempty"`                                                      // 0 = 不限制
+	MemoryMb      int64                  `protobuf:"varint,7,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`                                                       // 0 = 不限制
+	GpuCount      int32                  `protobuf:"varint,8,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`                                                       // >0 时申请 NVIDIA GPU
+	GpuType       string                 `protobuf:"bytes,9,opt,name=gpu_type,json=gpuType,proto3" json:"gpu_type,omitempty"`                                                           // 写入标签/环境变量,DeviceRequest 不区分型号
+	Runtime       string                 `protobuf:"bytes,10,opt,name=runtime,proto3" json:"runtime,omitempty"`                                                                         // 如 nvidia;为空时按需自动设置
+	Labels        map[string]string      `protobuf:"bytes,11,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // 资源归属标签
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -633,6 +639,48 @@ func (x *CreateContainerReq) GetEnv() []string {
 func (x *CreateContainerReq) GetPorts() []*PortBinding {
 	if x != nil {
 		return x.Ports
+	}
+	return nil
+}
+
+func (x *CreateContainerReq) GetCpuCores() float64 {
+	if x != nil {
+		return x.CpuCores
+	}
+	return 0
+}
+
+func (x *CreateContainerReq) GetMemoryMb() int64 {
+	if x != nil {
+		return x.MemoryMb
+	}
+	return 0
+}
+
+func (x *CreateContainerReq) GetGpuCount() int32 {
+	if x != nil {
+		return x.GpuCount
+	}
+	return 0
+}
+
+func (x *CreateContainerReq) GetGpuType() string {
+	if x != nil {
+		return x.GpuType
+	}
+	return ""
+}
+
+func (x *CreateContainerReq) GetRuntime() string {
+	if x != nil {
+		return x.Runtime
+	}
+	return ""
+}
+
+func (x *CreateContainerReq) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
 	}
 	return nil
 }
@@ -972,13 +1020,23 @@ const file_container_proto_rawDesc = "" +
 	"\vPortBinding\x12\x1b\n" +
 	"\thost_port\x18\x01 \x01(\tR\bhostPort\x12%\n" +
 	"\x0econtainer_port\x18\x02 \x01(\tR\rcontainerPort\x12\x1a\n" +
-	"\bprotocol\x18\x03 \x01(\tR\bprotocol\"\x97\x01\n" +
+	"\bprotocol\x18\x03 \x01(\tR\bprotocol\"\xa1\x03\n" +
 	"\x12CreateContainerReq\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\x03R\x06nodeId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
 	"\x05image\x18\x03 \x01(\tR\x05image\x12\x10\n" +
 	"\x03env\x18\x04 \x03(\tR\x03env\x12,\n" +
-	"\x05ports\x18\x05 \x03(\v2\x16.container.PortBindingR\x05ports\"9\n" +
+	"\x05ports\x18\x05 \x03(\v2\x16.container.PortBindingR\x05ports\x12\x1b\n" +
+	"\tcpu_cores\x18\x06 \x01(\x01R\bcpuCores\x12\x1b\n" +
+	"\tmemory_mb\x18\a \x01(\x03R\bmemoryMb\x12\x1b\n" +
+	"\tgpu_count\x18\b \x01(\x05R\bgpuCount\x12\x19\n" +
+	"\bgpu_type\x18\t \x01(\tR\agpuType\x12\x18\n" +
+	"\aruntime\x18\n" +
+	" \x01(\tR\aruntime\x12A\n" +
+	"\x06labels\x18\v \x03(\v2).container.CreateContainerReq.LabelsEntryR\x06labels\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"9\n" +
 	"\x14CreateContainerReply\x12!\n" +
 	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\"\x82\x01\n" +
 	"\x10ContainerLogsReq\x12\x17\n" +
@@ -1023,7 +1081,7 @@ func file_container_proto_rawDescGZIP() []byte {
 	return file_container_proto_rawDescData
 }
 
-var file_container_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_container_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_container_proto_goTypes = []any{
 	(*PortInfo)(nil),             // 0: container.PortInfo
 	(*ContainerSummary)(nil),     // 1: container.ContainerSummary
@@ -1040,28 +1098,30 @@ var file_container_proto_goTypes = []any{
 	(*ContainerLogsReply)(nil),   // 12: container.ContainerLogsReply
 	(*ContainerStatsReq)(nil),    // 13: container.ContainerStatsReq
 	(*ContainerStatsReply)(nil),  // 14: container.ContainerStatsReply
+	nil,                          // 15: container.CreateContainerReq.LabelsEntry
 }
 var file_container_proto_depIdxs = []int32{
 	0,  // 0: container.ContainerSummary.ports:type_name -> container.PortInfo
 	1,  // 1: container.ListContainersReply.containers:type_name -> container.ContainerSummary
 	8,  // 2: container.CreateContainerReq.ports:type_name -> container.PortBinding
-	2,  // 3: container.Container.ListContainers:input_type -> container.ListContainersReq
-	4,  // 4: container.Container.ContainerAction:input_type -> container.ContainerActionReq
-	6,  // 5: container.Container.RemoveContainer:input_type -> container.RemoveContainerReq
-	9,  // 6: container.Container.CreateContainer:input_type -> container.CreateContainerReq
-	11, // 7: container.Container.ContainerLogs:input_type -> container.ContainerLogsReq
-	13, // 8: container.Container.ContainerStats:input_type -> container.ContainerStatsReq
-	3,  // 9: container.Container.ListContainers:output_type -> container.ListContainersReply
-	5,  // 10: container.Container.ContainerAction:output_type -> container.ContainerActionReply
-	7,  // 11: container.Container.RemoveContainer:output_type -> container.RemoveContainerReply
-	10, // 12: container.Container.CreateContainer:output_type -> container.CreateContainerReply
-	12, // 13: container.Container.ContainerLogs:output_type -> container.ContainerLogsReply
-	14, // 14: container.Container.ContainerStats:output_type -> container.ContainerStatsReply
-	9,  // [9:15] is the sub-list for method output_type
-	3,  // [3:9] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	15, // 3: container.CreateContainerReq.labels:type_name -> container.CreateContainerReq.LabelsEntry
+	2,  // 4: container.Container.ListContainers:input_type -> container.ListContainersReq
+	4,  // 5: container.Container.ContainerAction:input_type -> container.ContainerActionReq
+	6,  // 6: container.Container.RemoveContainer:input_type -> container.RemoveContainerReq
+	9,  // 7: container.Container.CreateContainer:input_type -> container.CreateContainerReq
+	11, // 8: container.Container.ContainerLogs:input_type -> container.ContainerLogsReq
+	13, // 9: container.Container.ContainerStats:input_type -> container.ContainerStatsReq
+	3,  // 10: container.Container.ListContainers:output_type -> container.ListContainersReply
+	5,  // 11: container.Container.ContainerAction:output_type -> container.ContainerActionReply
+	7,  // 12: container.Container.RemoveContainer:output_type -> container.RemoveContainerReply
+	10, // 13: container.Container.CreateContainer:output_type -> container.CreateContainerReply
+	12, // 14: container.Container.ContainerLogs:output_type -> container.ContainerLogsReply
+	14, // 15: container.Container.ContainerStats:output_type -> container.ContainerStatsReply
+	10, // [10:16] is the sub-list for method output_type
+	4,  // [4:10] is the sub-list for method input_type
+	4,  // [4:4] is the sub-list for extension type_name
+	4,  // [4:4] is the sub-list for extension extendee
+	0,  // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_container_proto_init() }
@@ -1075,7 +1135,7 @@ func file_container_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_container_proto_rawDesc), len(file_container_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

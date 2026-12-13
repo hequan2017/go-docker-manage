@@ -11,8 +11,8 @@ import (
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/errdefs"
 	dc "github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 )
@@ -191,6 +191,51 @@ func TestCreateAndRemoveContainer(t *testing.T) {
 	}
 }
 
+func TestCreateGPUContainer(t *testing.T) {
+	cli, _ := newTestServer(t)
+	ctx := context.Background()
+
+	image := "pytorch/pytorch:2.4.0-cuda12.1-cudnn9-runtime"
+	created, err := cli.ContainerCreate(ctx, &container.Config{
+		Image:  image,
+		Env:    []string{"NVIDIA_VISIBLE_DEVICES=all"},
+		Labels: map[string]string{"gdm.managed": "true", "gdm.gpu_model": "RTX 4090"},
+	}, &container.HostConfig{
+		Runtime: "nvidia",
+		Resources: container.Resources{
+			NanoCPUs: 8_000_000_000,
+			Memory:   32 * 1024 * 1024 * 1024,
+			DeviceRequests: []container.DeviceRequest{{
+				Count:        2,
+				Capabilities: [][]string{{"gpu"}},
+			}},
+		},
+	}, nil, nil, "gpu-test")
+	if err != nil {
+		t.Fatalf("create gpu container: %v", err)
+	}
+
+	inspect, err := cli.ContainerInspect(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("inspect: %v", err)
+	}
+	if inspect.HostConfig.Runtime != "nvidia" {
+		t.Fatalf("runtime = %q", inspect.HostConfig.Runtime)
+	}
+	if inspect.HostConfig.NanoCPUs != 8_000_000_000 {
+		t.Fatalf("nano cpus = %d", inspect.HostConfig.NanoCPUs)
+	}
+	if inspect.HostConfig.Memory != 32*1024*1024*1024 {
+		t.Fatalf("memory = %d", inspect.HostConfig.Memory)
+	}
+	if len(inspect.HostConfig.DeviceRequests) != 1 || inspect.HostConfig.DeviceRequests[0].Count != 2 {
+		t.Fatalf("device requests = %+v", inspect.HostConfig.DeviceRequests)
+	}
+	if inspect.Config.Labels["gdm.gpu_model"] != "RTX 4090" {
+		t.Fatalf("labels = %+v", inspect.Config.Labels)
+	}
+}
+
 func TestContainerLogsStdcopy(t *testing.T) {
 	cli, _ := newTestServer(t)
 	ctx := context.Background()
@@ -255,8 +300,8 @@ func TestImageLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("image list: %v", err)
 	}
-	if len(images) != 7 {
-		t.Fatalf("expect 7 seeded images, got %d", len(images))
+	if len(images) != 8 {
+		t.Fatalf("expect 8 seeded images, got %d", len(images))
 	}
 
 	// pull 新镜像

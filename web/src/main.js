@@ -5,9 +5,19 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import 'element-plus/dist/index.css'
 import App from './App.vue'
 import router from './router'
+import { useAuthStore } from './store/auth'
+import './styles/index.css'
 
 const app = createApp(App)
-app.use(createPinia())
+const pinia = createPinia()
+
+app.use(pinia)
 app.use(router)
 app.use(ElementPlus, { locale: zhCn })
 app.mount('#app')
+
+// 刷新后先按本地缓存渲染，再向服务端刷新用户信息；401 由 axios 拦截器统一处理。
+const auth = useAuthStore(pinia)
+if (auth.token) {
+  auth.fetchUserInfo().catch(() => {})
+}

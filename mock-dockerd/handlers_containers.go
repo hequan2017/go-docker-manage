@@ -69,13 +69,21 @@ func containerIP(c *mContainer) string {
 // ---------- POST /containers/create?name=xxx ----------
 
 type createBody struct {
-	Image        string            `json:"Image"`
-	Env          []string          `json:"Env"`
-	Labels       map[string]string `json:"Labels"`
+	Image        string              `json:"Image"`
+	Env          []string            `json:"Env"`
+	Labels       map[string]string   `json:"Labels"`
 	ExposedPorts map[string]struct{} `json:"ExposedPorts"`
 	HostConfig   struct {
-		PortBindings map[string][]portBinding `json:"PortBindings"`
-		NetworkMode  string                   `json:"NetworkMode"`
+		PortBindings   map[string][]portBinding `json:"PortBindings"`
+		NetworkMode    string                   `json:"NetworkMode"`
+		Runtime        string                   `json:"Runtime"`
+		NanoCPUs       int64                    `json:"NanoCpus"`
+		Memory         int64                    `json:"Memory"`
+		DeviceRequests []struct {
+			Driver       string     `json:"Driver"`
+			Count        int        `json:"Count"`
+			Capabilities [][]string `json:"Capabilities"`
+		} `json:"DeviceRequests"`
 	} `json:"HostConfig"`
 }
 
@@ -121,13 +129,27 @@ func handleContainerCreate(s *store) http.HandlerFunc {
 			State:    stateCreated,
 			Env:      append([]string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}, body.Env...),
 			Labels:   body.Labels,
+			NanoCPUs: body.HostConfig.NanoCPUs,
+			Memory:   body.HostConfig.Memory,
+			Runtime:  body.HostConfig.Runtime,
 			cpuBase:  0.3 + rand.Float64()*2,
 			memBase:  (16 + rand.Float64()*128) * 1024 * 1024,
+		}
+		for _, req := range body.HostConfig.DeviceRequests {
+			if req.Count > 0 {
+				c.GpuCount += req.Count
+			}
 		}
 		if c.Labels == nil {
 			c.Labels = map[string]string{}
 		}
 		c.Labels["source"] = "mock-dockerd"
+		now := time.Now()
+		c.logLines = []logLine{
+			{now, 1, fmt.Sprintf("[gpu] container %s created (runtime=%s, cpus=%d, memory=%dMB)\n", name, c.Runtime, c.NanoCPUs/1_000_000_000, c.Memory/(1024*1024))},
+			{now, 1, fmt.Sprintf("[gpu] requested %d NVIDIA GPU device(s)\n", c.GpuCount)},
+			{now, 1, "[gpu] CUDA runtime ready, waiting for workload...\n"},
+		}
 		// 端口绑定 → Ports 列表
 		for portProto, bindings := range body.HostConfig.PortBindings {
 			privatePort, proto := parsePortProto(portProto)
@@ -229,7 +251,11 @@ func handleContainerInspect(s *store, w http.ResponseWriter, r *http.Request, re
 		"Driver":       "overlay2",
 		"Platform":     "linux",
 		"HostConfig": map[string]any{
-			"NetworkMode": "bridge",
+			"NetworkMode":    "bridge",
+			"Runtime":        c.Runtime,
+			"NanoCpus":       c.NanoCPUs,
+			"Memory":         c.Memory,
+			"DeviceRequests": gpuRequests(c.GpuCount),
 		},
 		"Config": map[string]any{
 			"Hostname": c.ID[:12],
@@ -242,14 +268,28 @@ func handleContainerInspect(s *store, w http.ResponseWriter, r *http.Request, re
 			"Ports":     portsMap,
 			"Networks": map[string]any{
 				"bridge": map[string]any{
-					"Gateway":   "172.17.0.1",
-					"IPAddress": containerIP(c),
+					"Gateway":    "172.17.0.1",
+					"IPAddress":  containerIP(c),
 					"MacAddress": "02:42:ac:11:00:02",
 				},
 			},
 		},
 		"Mounts": []any{},
 	})
+}
+
+// gpuRequests 把记录的 GPU 数量还原成 Docker inspect 的 DeviceRequests 结构
+func gpuRequests(count int) []map[string]any {
+	if count <= 0 {
+		return []map[string]any{}
+	}
+	return []map[string]any{{
+		"Driver":       "",
+		"Count":        count,
+		"DeviceIDs":    nil,
+		"Capabilities": [][]string{{"gpu"}},
+		"Options":      map[string]string{},
+	}}
 }
 
 // ---------- POST /containers/{id}/start|stop|restart|kill|pause|unpause ----------
@@ -438,7 +478,7 @@ func (c *mContainer) statsSnapshot(cur time.Time) map[string]any {
 		"storage_stats": map[string]any{},
 		"cpu_stats": map[string]any{
 			"cpu_usage": map[string]any{
-				"total_usage":        c.lastTotal,
+				"total_usage":         c.lastTotal,
 				"usage_in_kernelmode": uint64(float64(c.lastTotal) * 0.15),
 				"usage_in_usermode":   uint64(float64(c.lastTotal) * 0.85),
 			},
@@ -448,7 +488,7 @@ func (c *mContainer) statsSnapshot(cur time.Time) map[string]any {
 		},
 		"precpu_stats": map[string]any{
 			"cpu_usage": map[string]any{
-				"total_usage":        preTotal,
+				"total_usage":         preTotal,
 				"usage_in_kernelmode": uint64(float64(preTotal) * 0.15),
 				"usage_in_usermode":   uint64(float64(preTotal) * 0.85),
 			},
@@ -459,7 +499,7 @@ func (c *mContainer) statsSnapshot(cur time.Time) map[string]any {
 		"memory_stats": map[string]any{
 			"usage":     uint64(memNow),
 			"max_usage": uint64(memNow * 1.2),
-			"limit":     8 * 1024 * 1024 * 1024,
+			"limit":     memLimit(c),
 			"stats":     map[string]any{"inactive_file": uint64(memNow / 3)},
 		},
 	}
@@ -473,4 +513,11 @@ func (c *mContainer) statsSnapshot(cur time.Time) map[string]any {
 		}
 	}
 	return snap
+}
+
+func memLimit(c *mContainer) uint64 {
+	if c.Memory > 0 {
+		return uint64(c.Memory)
+	}
+	return 8 * 1024 * 1024 * 1024
 }

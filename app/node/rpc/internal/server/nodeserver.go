@@ -29,6 +29,10 @@ func (s *NodeServer) GetNode(ctx context.Context, in *pb.GetNodeReq) (*pb.GetNod
 	return logic.NewNodeLogic(ctx, s.svcCtx).GetNode(in)
 }
 
+func (s *NodeServer) UpdateNode(ctx context.Context, in *pb.UpdateNodeReq) (*pb.UpdateNodeReply, error) {
+	return logic.NewNodeLogic(ctx, s.svcCtx).UpdateNode(in)
+}
+
 func (s *NodeServer) DeleteNode(ctx context.Context, in *pb.DeleteNodeReq) (*pb.DeleteNodeReply, error) {
 	return logic.NewNodeLogic(ctx, s.svcCtx).DeleteNode(in)
 }

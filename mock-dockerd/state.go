@@ -30,20 +30,24 @@ type mPort struct {
 
 // mContainer 内存容器对象(字段与 Docker API 响应对齐)
 type mContainer struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"` // 不带 /
-	Image     string    `json:"image"`
-	ImageID   string    `json:"image_id"`
-	Command   string    `json:"command"`
-	Created   time.Time `json:"created"`
-	State     string    `json:"state"`
-	StartedAt time.Time `json:"started_at"`
-	Finished  time.Time `json:"finished_at"`
-	ExitCode  int       `json:"exit_code"`
-	Pid       int       `json:"pid"`
-	Ports     []mPort   `json:"ports"`
-	Env       []string  `json:"env"`
+	ID        string            `json:"id"`
+	Name      string            `json:"name"` // 不带 /
+	Image     string            `json:"image"`
+	ImageID   string            `json:"image_id"`
+	Command   string            `json:"command"`
+	Created   time.Time         `json:"created"`
+	State     string            `json:"state"`
+	StartedAt time.Time         `json:"started_at"`
+	Finished  time.Time         `json:"finished_at"`
+	ExitCode  int               `json:"exit_code"`
+	Pid       int               `json:"pid"`
+	Ports     []mPort           `json:"ports"`
+	Env       []string          `json:"env"`
 	Labels    map[string]string `json:"labels"`
+	NanoCPUs  int64             `json:"nano_cpus"`
+	Memory    int64             `json:"memory"`
+	GpuCount  int               `json:"gpu_count"`
+	Runtime   string            `json:"runtime"`
 
 	// stats 基线,让每个容器的资源占用有辨识度
 	cpuBase float64 `json:"-"`
@@ -54,8 +58,8 @@ type mContainer struct {
 	lastSystem uint64    `json:"-"` // 累计系统 CPU 时间 ns
 	lastSample time.Time `json:"-"`
 
-	mu        sync.Mutex `json:"-"`
-	logLines  []logLine  `json:"-"`
+	mu       sync.Mutex `json:"-"`
+	logLines []logLine  `json:"-"`
 }
 
 type logLine struct {
@@ -72,7 +76,7 @@ type mImage struct {
 }
 
 type store struct {
-	mu        sync.RWMutex
+	mu         sync.RWMutex
 	containers []*mContainer
 	images     []*mImage
 	dataPath   string // 非空则持久化到 JSON

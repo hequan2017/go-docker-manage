@@ -9,3 +9,8 @@ Nacos:
 
 DB:
   Path: data/user.db
+
+BootstrapAdmin:
+  Username: admin
+  Password: admin123
+  Nickname: Administrator

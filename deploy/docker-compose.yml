@@ -104,6 +104,20 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  order-rpc:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.svc
+      args: { SVC: app/order/rpc }
+    environment: *svc-env
+    command: ["-f", "etc/order.yaml"]
+    volumes:
+      - order-data:/app/data
+    depends_on:
+      nacos-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
   gateway:
     build:
       context: ..
@@ -116,6 +130,8 @@ services:
     depends_on:
       nacos-init:
         condition: service_completed_successfully
+      order-rpc:
+        condition: service_started
     restart: unless-stopped
 
   # ---------- Web UI ----------
@@ -137,3 +153,4 @@ volumes:
   mock-data:
   user-data:
   node-data:
+  order-data:

@@ -5,6 +5,7 @@
 set -e
 
 SERVER="${1:-root@192.168.112.138}"
+HOST="${SERVER#*@}"
 REMOTE_DIR="/opt/go-docker-manage"
 
 echo "==> [1/4] sync source to $SERVER:$REMOTE_DIR"
@@ -35,6 +36,6 @@ ssh "$SERVER" "cd $REMOTE_DIR && GATEWAY=http://127.0.0.1:8888 bash scripts/boot
 
 echo
 echo "deploy finished:"
-echo "  Web UI : http://192.168.112.138:8180/"
-echo "  API    : http://192.168.112.138:8888/api/health"
-echo "  Nacos  : http://192.168.112.138:8848/nacos  (nacos/nacos)"
+echo "  Web UI : http://$HOST:8180/"
+echo "  API    : http://$HOST:8888/api/health"
+echo "  Nacos  : http://$HOST:8848/nacos  (nacos/nacos)"

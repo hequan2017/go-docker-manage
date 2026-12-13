@@ -1,0 +1,230 @@
+syntax = "proto3";
+
+package order;
+
+option go_package = "github.com/hequan2017/go-docker-manage/app/order/rpc/pb;pb";
+
+message GpuPlan {
+  int64 id = 1;
+  string name = 2;
+  string gpu_model = 3;
+  int32 gpu_count = 4;
+  int32 cpu_cores = 5;
+  int64 memory_mb = 6;
+  int64 price_per_hour_cents = 7;
+  string image = 8;
+  int32 stock = 9;
+  int64 node_id = 10;
+  string status = 11;
+  string description = 12;
+  string created_at = 13;
+}
+
+message ListPlansReq {
+  bool include_offline = 1;
+  int64 node_id = 2;
+}
+
+message ListPlansReply {
+  repeated GpuPlan plans = 1;
+}
+
+message GetPlanReq { int64 id = 1; }
+message GetPlanReply { GpuPlan plan = 1; }
+
+message CreatePlanReq {
+  string name = 1;
+  string gpu_model = 2;
+  int32 gpu_count = 3;
+  int32 cpu_cores = 4;
+  int64 memory_mb = 5;
+  int64 price_per_hour_cents = 6;
+  string image = 7;
+  int32 stock = 8;
+  int64 node_id = 9;
+  string status = 10;
+  string description = 11;
+}
+
+message CreatePlanReply { int64 id = 1; }
+
+message UpdatePlanReq {
+  int64 id = 1;
+  string name = 2;
+  string gpu_model = 3;
+  int32 gpu_count = 4;
+  int32 cpu_cores = 5;
+  int64 memory_mb = 6;
+  int64 price_per_hour_cents = 7;
+  string image = 8;
+  int32 stock = 9;
+  int64 node_id = 10;
+  string status = 11;
+  string description = 12;
+}
+
+message UpdatePlanReply {}
+
+message DeletePlanReq { int64 id = 1; }
+message DeletePlanReply {}
+
+message Wallet {
+  int64 user_id = 1;
+  int64 balance_cents = 2;
+  int64 total_recharge_cents = 3;
+  int64 total_consume_cents = 4;
+}
+
+message GetWalletReq { int64 user_id = 1; }
+message GetWalletReply { Wallet wallet = 1; }
+
+message RechargeReq {
+  int64 user_id = 1;
+  int64 amount_cents = 2;
+  string remark = 3;
+}
+message RechargeReply { Wallet wallet = 1; }
+
+message AdjustWalletReq {
+  int64 user_id = 1;
+  int64 amount_cents = 2;
+  string remark = 3;
+}
+message AdjustWalletReply { Wallet wallet = 1; }
+
+message Transaction {
+  int64 id = 1;
+  int64 user_id = 2;
+  string type = 3;
+  int64 amount_cents = 4;
+  int64 balance_after_cents = 5;
+  string remark = 6;
+  int64 order_id = 7;
+  string created_at = 8;
+}
+
+message ListTransactionsReq {
+  int64 user_id = 1;
+  int32 limit = 2;
+}
+message ListTransactionsReply { repeated Transaction transactions = 1; }
+
+message OrderInfo {
+  int64 id = 1;
+  string order_no = 2;
+  int64 user_id = 3;
+  int64 plan_id = 4;
+  string plan_name = 5;
+  string gpu_model = 6;
+  int32 gpu_count = 7;
+  int32 cpu_cores = 8;
+  int64 memory_mb = 9;
+  int64 price_per_hour_cents = 10;
+  string image = 11;
+  int64 node_id = 12;
+  string container_id = 13;
+  string name = 14;
+  string status = 15;
+  int64 prepaid_cents = 16;
+  int64 final_cents = 17;
+  int64 used_seconds = 18;
+  string started_at = 19;
+  string stopped_at = 20;
+  string created_at = 21;
+  string last_error = 22;
+}
+
+message CreateOrderReq {
+  int64 user_id = 1;
+  int64 plan_id = 2;
+  string name = 3;
+}
+message CreateOrderReply { OrderInfo order = 1; }
+
+message MarkOrderRunningReq {
+  int64 order_id = 1;
+  string container_id = 2;
+}
+message MarkOrderRunningReply { OrderInfo order = 1; }
+
+message FailOrderReq {
+  int64 order_id = 1;
+  string reason = 2;
+}
+message FailOrderReply {}
+
+message StartOrderReq {
+  int64 order_id = 1;
+  int64 user_id = 2;
+}
+message StartOrderReply { OrderInfo order = 1; }
+
+message StopOrderReq {
+  int64 order_id = 1;
+  int64 user_id = 2;
+}
+message StopOrderReply { OrderInfo order = 1; }
+
+message DeleteOrderReq {
+  int64 order_id = 1;
+  int64 user_id = 2;
+  bool admin = 3;
+  bool force = 4;
+}
+message DeleteOrderReply {
+  OrderInfo order = 1;
+  int64 refund_cents = 2;
+  int64 extra_cents = 3;
+}
+
+message GetOrderReq {
+  int64 order_id = 1;
+  int64 user_id = 2;
+  bool admin = 3;
+}
+message GetOrderReply { OrderInfo order = 1; }
+
+message ListOrdersReq {
+  int64 user_id = 1;
+  bool admin = 2;
+  string status = 3;
+  string keyword = 4;
+  int32 limit = 5;
+  int32 offset = 6;
+}
+message ListOrdersReply {
+  int64 total = 1;
+  repeated OrderInfo orders = 2;
+}
+
+message OrderStatsReq {}
+message OrderStatsReply {
+  int64 plan_total = 1;
+  int64 order_total = 2;
+  int64 running_orders = 3;
+  int64 total_revenue_cents = 4;
+  int64 today_revenue_cents = 5;
+}
+
+service Order {
+  rpc ListPlans(ListPlansReq) returns (ListPlansReply);
+  rpc GetPlan(GetPlanReq) returns (GetPlanReply);
+  rpc CreatePlan(CreatePlanReq) returns (CreatePlanReply);
+  rpc UpdatePlan(UpdatePlanReq) returns (UpdatePlanReply);
+  rpc DeletePlan(DeletePlanReq) returns (DeletePlanReply);
+
+  rpc GetWallet(GetWalletReq) returns (GetWalletReply);
+  rpc Recharge(RechargeReq) returns (RechargeReply);
+  rpc AdjustWallet(AdjustWalletReq) returns (AdjustWalletReply);
+  rpc ListTransactions(ListTransactionsReq) returns (ListTransactionsReply);
+
+  rpc CreateOrder(CreateOrderReq) returns (CreateOrderReply);
+  rpc MarkOrderRunning(MarkOrderRunningReq) returns (MarkOrderRunningReply);
+  rpc FailOrder(FailOrderReq) returns (FailOrderReply);
+  rpc StartOrder(StartOrderReq) returns (StartOrderReply);
+  rpc StopOrder(StopOrderReq) returns (StopOrderReply);
+  rpc DeleteOrder(DeleteOrderReq) returns (DeleteOrderReply);
+  rpc GetOrder(GetOrderReq) returns (GetOrderReply);
+  rpc ListOrders(ListOrdersReq) returns (ListOrdersReply);
+  rpc OrderStats(OrderStatsReq) returns (OrderStatsReply);
+}

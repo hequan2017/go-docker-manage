@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/network"
@@ -114,6 +115,15 @@ func (l *ContainerLogic) RemoveContainer(in *pb.RemoveContainerReq) (*pb.RemoveC
 	return &pb.RemoveContainerReply{}, nil
 }
 
+func hasEnv(env []string, prefix string) bool {
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *ContainerLogic) CreateContainer(in *pb.CreateContainerReq) (*pb.CreateContainerReply, error) {
 	node, cli, err := l.docker(in.NodeId)
 	if err != nil {
@@ -121,10 +131,40 @@ func (l *ContainerLogic) CreateContainer(in *pb.CreateContainerReq) (*pb.CreateC
 	}
 
 	cfg := &container.Config{
-		Image: in.Image,
-		Env:   in.Env,
+		Image:  in.Image,
+		Env:    in.Env,
+		Labels: in.Labels,
 	}
 	hostCfg := &container.HostConfig{}
+	if in.CpuCores > 0 {
+		hostCfg.Resources.NanoCPUs = int64(in.CpuCores * 1e9)
+	}
+	if in.MemoryMb > 0 {
+		hostCfg.Resources.Memory = in.MemoryMb * 1024 * 1024
+	}
+	if in.Runtime != "" {
+		hostCfg.Runtime = in.Runtime
+	}
+	// GPU 实例:通过 Docker DeviceRequests 申请 NVIDIA 设备;真实节点需要 nvidia-container-toolkit
+	if in.GpuCount > 0 {
+		hostCfg.Resources.DeviceRequests = []container.DeviceRequest{{
+			Count:        int(in.GpuCount),
+			Capabilities: [][]string{{"gpu"}},
+		}}
+		if hostCfg.Runtime == "" {
+			hostCfg.Runtime = "nvidia"
+		}
+		if !hasEnv(cfg.Env, "NVIDIA_VISIBLE_DEVICES=") {
+			cfg.Env = append(cfg.Env, "NVIDIA_VISIBLE_DEVICES=all")
+		}
+		if !hasEnv(cfg.Env, "NVIDIA_DRIVER_CAPABILITIES=") {
+			cfg.Env = append(cfg.Env, "NVIDIA_DRIVER_CAPABILITIES=compute,utility")
+		}
+		hostCfg.RestartPolicy = container.RestartPolicy{Name: "unless-stopped"}
+	}
+	if in.Labels["gdm.managed"] == "true" && hostCfg.RestartPolicy.Name == "" {
+		hostCfg.RestartPolicy = container.RestartPolicy{Name: "unless-stopped"}
+	}
 	if len(in.Ports) > 0 {
 		exposed := nat.PortSet{}
 		bindings := nat.PortMap{}
@@ -145,7 +185,7 @@ func (l *ContainerLogic) CreateContainer(in *pb.CreateContainerReq) (*pb.CreateC
 	if err != nil {
 		return nil, dockerx.ToStatus(err)
 	}
-	l.Infof("container %s created on node %s (image=%s)", shortID(resp.ID), node.Name, in.Image)
+	l.Infof("container %s created on node %s (image=%s cpu=%.1f mem=%dMB gpu=%d)", shortID(resp.ID), node.Name, in.Image, in.CpuCores, in.MemoryMb, in.GpuCount)
 	return &pb.CreateContainerReply{ContainerId: resp.ID}, nil
 }
 

@@ -52,6 +52,8 @@ func httpStatusOf(code int) int {
 		return http.StatusBadRequest
 	case errorx.CodeUnauthorized:
 		return http.StatusUnauthorized
+	case errorx.CodeForbidden:
+		return http.StatusForbidden
 	case errorx.CodeNotFound:
 		return http.StatusNotFound
 	case errorx.CodeConflict:
@@ -78,6 +80,8 @@ func classify(err error) (int, string) {
 			return errorx.CodeConflict, st.Message()
 		case codes.Unauthenticated:
 			return errorx.CodeUnauthorized, st.Message()
+		case codes.PermissionDenied:
+			return errorx.CodeForbidden, st.Message()
 		case codes.Unavailable, codes.DeadlineExceeded:
 			return errorx.CodeRpcError, "下游服务不可用: " + st.Message()
 		default:

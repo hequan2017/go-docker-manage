@@ -1,4 +1,4 @@
-// 认证逻辑:注册/登录(签发 JWT)/当前用户
+// 认证逻辑:注册/登录(签发 JWT)/当前用户/修改密码
 package logic
 
 import (
@@ -31,7 +31,7 @@ func (l *AuthLogic) Register(in *types.RegisterReq) (*types.UserBrief, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &types.UserBrief{UserId: resp.UserId, Username: in.Username, Nickname: in.Nickname}, nil
+	return &types.UserBrief{UserId: resp.UserId, Username: in.Username, Nickname: in.Nickname, Role: resp.Role}, nil
 }
 
 func (l *AuthLogic) Login(in *types.LoginReq) (*types.LoginResp, error) {
@@ -48,6 +48,8 @@ func (l *AuthLogic) Login(in *types.LoginReq) (*types.LoginResp, error) {
 		"uid":      u.UserId,
 		"username": u.Username,
 		"nickname": u.Nickname,
+		"role":     u.Role,
+		"status":   u.Status,
 		"iat":      now,
 		"exp":      now + expire,
 	}
@@ -58,7 +60,7 @@ func (l *AuthLogic) Login(in *types.LoginReq) (*types.LoginResp, error) {
 	return &types.LoginResp{
 		Token:     token,
 		ExpiresAt: now + expire,
-		User:      types.UserBrief{UserId: u.UserId, Username: u.Username, Nickname: u.Nickname},
+		User:      types.UserBrief{UserId: u.UserId, Username: u.Username, Nickname: u.Nickname, Role: u.Role},
 	}, nil
 }
 
@@ -71,10 +73,25 @@ func (l *AuthLogic) UserInfo() (*types.UserInfoResp, error) {
 	if err != nil {
 		return nil, err
 	}
+	if u.Status != "active" {
+		return nil, errorx.New(errorx.CodeUnauthorized, "账号已被禁用")
+	}
 	return &types.UserInfoResp{
-		UserBrief: types.UserBrief{UserId: u.UserId, Username: u.Username, Nickname: u.Nickname},
+		UserBrief: types.UserBrief{UserId: u.UserId, Username: u.Username, Nickname: u.Nickname, Role: u.Role},
+		Status:    u.Status,
 		CreatedAt: u.CreatedAt,
 	}, nil
+}
+
+func (l *AuthLogic) ChangePassword(in *types.ChangePasswordReq) error {
+	uid, err := uidFromCtx(l.ctx)
+	if err != nil {
+		return err
+	}
+	_, err = l.svcCtx.UserRpc.ChangePassword(l.ctx, &userpb.ChangePasswordReq{
+		UserId: uid, OldPassword: in.OldPassword, NewPassword: in.NewPassword,
+	})
+	return err
 }
 
 // uidFromCtx 从 JWT claims(由 rest 中间件写入 ctx)取用户 ID。
@@ -94,3 +111,13 @@ func uidFromCtx(ctx context.Context) (int64, error) {
 	}
 	return 0, errorx.New(errorx.CodeUnauthorized, "令牌中缺少用户信息")
 }
+
+// roleFromCtx 从 JWT claims 取角色。旧令牌没有 role 时按普通用户处理。
+func roleFromCtx(ctx context.Context) string {
+	if v, ok := ctx.Value("role").(string); ok {
+		return v
+	}
+	return "user"
+}
+
+func isAdmin(ctx context.Context) bool { return roleFromCtx(ctx) == "admin" }

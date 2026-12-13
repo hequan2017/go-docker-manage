@@ -39,5 +39,14 @@ func (l *LoginLogic) Login(in *pb.LoginReq) (*pb.LoginReply, error) {
 	if bcrypt.CompareHashAndPassword([]byte(u.Password), []byte(in.Password)) != nil {
 		return nil, errBadCredentials
 	}
-	return &pb.LoginReply{UserId: u.ID, Username: u.Username, Nickname: u.Nickname}, nil
+	if u.Status == model.StatusDisabled {
+		return nil, status.Error(codes.Unauthenticated, "账号已被禁用,请联系管理员")
+	}
+	return &pb.LoginReply{
+		UserId:   u.ID,
+		Username: u.Username,
+		Nickname: u.Nickname,
+		Role:     u.Role,
+		Status:   u.Status,
+	}, nil
 }

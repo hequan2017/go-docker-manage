@@ -30,6 +30,8 @@ type NodeInfo struct {
 	Status        string                 `protobuf:"bytes,5,opt,name=status,proto3" json:"status,omitempty"`                                   // healthy / unhealthy / unknown
 	Description   string                 `protobuf:"bytes,6,opt,name=description,proto3" json:"description,omitempty"`
 	CreatedAt     string                 `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	GpuModel      string                 `protobuf:"bytes,8,opt,name=gpu_model,json=gpuModel,proto3" json:"gpu_model,omitempty"`
+	GpuCount      int32                  `protobuf:"varint,9,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,12 +115,28 @@ func (x *NodeInfo) GetCreatedAt() string {
 	return ""
 }
 
+func (x *NodeInfo) GetGpuModel() string {
+	if x != nil {
+		return x.GpuModel
+	}
+	return ""
+}
+
+func (x *NodeInfo) GetGpuCount() int32 {
+	if x != nil {
+		return x.GpuCount
+	}
+	return 0
+}
+
 type CreateNodeReq struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Host          string                 `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"`
 	DockerApiUrl  string                 `protobuf:"bytes,3,opt,name=docker_api_url,json=dockerApiUrl,proto3" json:"docker_api_url,omitempty"`
 	Description   string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	GpuModel      string                 `protobuf:"bytes,5,opt,name=gpu_model,json=gpuModel,proto3" json:"gpu_model,omitempty"`
+	GpuCount      int32                  `protobuf:"varint,6,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -179,6 +197,20 @@ func (x *CreateNodeReq) GetDescription() string {
 		return x.Description
 	}
 	return ""
+}
+
+func (x *CreateNodeReq) GetGpuModel() string {
+	if x != nil {
+		return x.GpuModel
+	}
+	return ""
+}
+
+func (x *CreateNodeReq) GetGpuCount() int32 {
+	if x != nil {
+		return x.GpuCount
+	}
+	return 0
 }
 
 type CreateNodeReply struct {
@@ -393,6 +425,142 @@ func (x *GetNodeReply) GetNode() *NodeInfo {
 	return nil
 }
 
+type UpdateNodeReq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Host          string                 `protobuf:"bytes,3,opt,name=host,proto3" json:"host,omitempty"`
+	DockerApiUrl  string                 `protobuf:"bytes,4,opt,name=docker_api_url,json=dockerApiUrl,proto3" json:"docker_api_url,omitempty"`
+	Description   string                 `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	GpuModel      string                 `protobuf:"bytes,6,opt,name=gpu_model,json=gpuModel,proto3" json:"gpu_model,omitempty"`
+	GpuCount      int32                  `protobuf:"varint,7,opt,name=gpu_count,json=gpuCount,proto3" json:"gpu_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateNodeReq) Reset() {
+	*x = UpdateNodeReq{}
+	mi := &file_node_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateNodeReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateNodeReq) ProtoMessage() {}
+
+func (x *UpdateNodeReq) ProtoReflect() protoreflect.Message {
+	mi := &file_node_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateNodeReq.ProtoReflect.Descriptor instead.
+func (*UpdateNodeReq) Descriptor() ([]byte, []int) {
+	return file_node_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *UpdateNodeReq) GetId() int64 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+func (x *UpdateNodeReq) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *UpdateNodeReq) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+func (x *UpdateNodeReq) GetDockerApiUrl() string {
+	if x != nil {
+		return x.DockerApiUrl
+	}
+	return ""
+}
+
+func (x *UpdateNodeReq) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *UpdateNodeReq) GetGpuModel() string {
+	if x != nil {
+		return x.GpuModel
+	}
+	return ""
+}
+
+func (x *UpdateNodeReq) GetGpuCount() int32 {
+	if x != nil {
+		return x.GpuCount
+	}
+	return 0
+}
+
+type UpdateNodeReply struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Node          *NodeInfo              `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpdateNodeReply) Reset() {
+	*x = UpdateNodeReply{}
+	mi := &file_node_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpdateNodeReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpdateNodeReply) ProtoMessage() {}
+
+func (x *UpdateNodeReply) ProtoReflect() protoreflect.Message {
+	mi := &file_node_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpdateNodeReply.ProtoReflect.Descriptor instead.
+func (*UpdateNodeReply) Descriptor() ([]byte, []int) {
+	return file_node_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *UpdateNodeReply) GetNode() *NodeInfo {
+	if x != nil {
+		return x.Node
+	}
+	return nil
+}
+
 type DeleteNodeReq struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            int64                  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -402,7 +570,7 @@ type DeleteNodeReq struct {
 
 func (x *DeleteNodeReq) Reset() {
 	*x = DeleteNodeReq{}
-	mi := &file_node_proto_msgTypes[7]
+	mi := &file_node_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -414,7 +582,7 @@ func (x *DeleteNodeReq) String() string {
 func (*DeleteNodeReq) ProtoMessage() {}
 
 func (x *DeleteNodeReq) ProtoReflect() protoreflect.Message {
-	mi := &file_node_proto_msgTypes[7]
+	mi := &file_node_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -427,7 +595,7 @@ func (x *DeleteNodeReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeReq.ProtoReflect.Descriptor instead.
 func (*DeleteNodeReq) Descriptor() ([]byte, []int) {
-	return file_node_proto_rawDescGZIP(), []int{7}
+	return file_node_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DeleteNodeReq) GetId() int64 {
@@ -445,7 +613,7 @@ type DeleteNodeReply struct {
 
 func (x *DeleteNodeReply) Reset() {
 	*x = DeleteNodeReply{}
-	mi := &file_node_proto_msgTypes[8]
+	mi := &file_node_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -457,7 +625,7 @@ func (x *DeleteNodeReply) String() string {
 func (*DeleteNodeReply) ProtoMessage() {}
 
 func (x *DeleteNodeReply) ProtoReflect() protoreflect.Message {
-	mi := &file_node_proto_msgTypes[8]
+	mi := &file_node_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -470,7 +638,7 @@ func (x *DeleteNodeReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteNodeReply.ProtoReflect.Descriptor instead.
 func (*DeleteNodeReply) Descriptor() ([]byte, []int) {
-	return file_node_proto_rawDescGZIP(), []int{8}
+	return file_node_proto_rawDescGZIP(), []int{10}
 }
 
 type HealthCheckReq struct {
@@ -482,7 +650,7 @@ type HealthCheckReq struct {
 
 func (x *HealthCheckReq) Reset() {
 	*x = HealthCheckReq{}
-	mi := &file_node_proto_msgTypes[9]
+	mi := &file_node_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -494,7 +662,7 @@ func (x *HealthCheckReq) String() string {
 func (*HealthCheckReq) ProtoMessage() {}
 
 func (x *HealthCheckReq) ProtoReflect() protoreflect.Message {
-	mi := &file_node_proto_msgTypes[9]
+	mi := &file_node_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -507,7 +675,7 @@ func (x *HealthCheckReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckReq.ProtoReflect.Descriptor instead.
 func (*HealthCheckReq) Descriptor() ([]byte, []int) {
-	return file_node_proto_rawDescGZIP(), []int{9}
+	return file_node_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *HealthCheckReq) GetId() int64 {
@@ -528,7 +696,7 @@ type HealthCheckReply struct {
 
 func (x *HealthCheckReply) Reset() {
 	*x = HealthCheckReply{}
-	mi := &file_node_proto_msgTypes[10]
+	mi := &file_node_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -540,7 +708,7 @@ func (x *HealthCheckReply) String() string {
 func (*HealthCheckReply) ProtoMessage() {}
 
 func (x *HealthCheckReply) ProtoReflect() protoreflect.Message {
-	mi := &file_node_proto_msgTypes[10]
+	mi := &file_node_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -553,7 +721,7 @@ func (x *HealthCheckReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthCheckReply.ProtoReflect.Descriptor instead.
 func (*HealthCheckReply) Descriptor() ([]byte, []int) {
-	return file_node_proto_rawDescGZIP(), []int{10}
+	return file_node_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *HealthCheckReply) GetOk() bool {
@@ -582,7 +750,7 @@ var File_node_proto protoreflect.FileDescriptor
 const file_node_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
-	"node.proto\x12\x04node\"\xc1\x01\n" +
+	"node.proto\x12\x04node\"\xfb\x01\n" +
 	"\bNodeInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -591,12 +759,16 @@ const file_node_proto_rawDesc = "" +
 	"\x06status\x18\x05 \x01(\tR\x06status\x12 \n" +
 	"\vdescription\x18\x06 \x01(\tR\vdescription\x12\x1d\n" +
 	"\n" +
-	"created_at\x18\a \x01(\tR\tcreatedAt\"\x7f\n" +
+	"created_at\x18\a \x01(\tR\tcreatedAt\x12\x1b\n" +
+	"\tgpu_model\x18\b \x01(\tR\bgpuModel\x12\x1b\n" +
+	"\tgpu_count\x18\t \x01(\x05R\bgpuCount\"\xb9\x01\n" +
 	"\rCreateNodeReq\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12$\n" +
 	"\x0edocker_api_url\x18\x03 \x01(\tR\fdockerApiUrl\x12 \n" +
-	"\vdescription\x18\x04 \x01(\tR\vdescription\"!\n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\x12\x1b\n" +
+	"\tgpu_model\x18\x05 \x01(\tR\bgpuModel\x12\x1b\n" +
+	"\tgpu_count\x18\x06 \x01(\x05R\bgpuCount\"!\n" +
 	"\x0fCreateNodeReply\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\"\x0e\n" +
 	"\fListNodesReq\"6\n" +
@@ -606,6 +778,16 @@ const file_node_proto_rawDesc = "" +
 	"GetNodeReq\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\"2\n" +
 	"\fGetNodeReply\x12\"\n" +
+	"\x04node\x18\x01 \x01(\v2\x0e.node.NodeInfoR\x04node\"\xc9\x01\n" +
+	"\rUpdateNodeReq\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04host\x18\x03 \x01(\tR\x04host\x12$\n" +
+	"\x0edocker_api_url\x18\x04 \x01(\tR\fdockerApiUrl\x12 \n" +
+	"\vdescription\x18\x05 \x01(\tR\vdescription\x12\x1b\n" +
+	"\tgpu_model\x18\x06 \x01(\tR\bgpuModel\x12\x1b\n" +
+	"\tgpu_count\x18\a \x01(\x05R\bgpuCount\"5\n" +
+	"\x0fUpdateNodeReply\x12\"\n" +
 	"\x04node\x18\x01 \x01(\v2\x0e.node.NodeInfoR\x04node\"\x1f\n" +
 	"\rDeleteNodeReq\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\"\x11\n" +
@@ -615,12 +797,14 @@ const file_node_proto_rawDesc = "" +
 	"\x10HealthCheckReply\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12%\n" +
-	"\x0edocker_version\x18\x03 \x01(\tR\rdockerVersion2\x9f\x02\n" +
+	"\x0edocker_version\x18\x03 \x01(\tR\rdockerVersion2\xd9\x02\n" +
 	"\x04Node\x128\n" +
 	"\n" +
 	"CreateNode\x12\x13.node.CreateNodeReq\x1a\x15.node.CreateNodeReply\x125\n" +
 	"\tListNodes\x12\x12.node.ListNodesReq\x1a\x14.node.ListNodesReply\x12/\n" +
 	"\aGetNode\x12\x10.node.GetNodeReq\x1a\x12.node.GetNodeReply\x128\n" +
+	"\n" +
+	"UpdateNode\x12\x13.node.UpdateNodeReq\x1a\x15.node.UpdateNodeReply\x128\n" +
 	"\n" +
 	"DeleteNode\x12\x13.node.DeleteNodeReq\x1a\x15.node.DeleteNodeReply\x12;\n" +
 	"\vHealthCheck\x12\x14.node.HealthCheckReq\x1a\x16.node.HealthCheckReplyB;Z9github.com/hequan2017/go-docker-manage/app/node/rpc/pb;pbb\x06proto3"
@@ -637,7 +821,7 @@ func file_node_proto_rawDescGZIP() []byte {
 	return file_node_proto_rawDescData
 }
 
-var file_node_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_node_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_node_proto_goTypes = []any{
 	(*NodeInfo)(nil),         // 0: node.NodeInfo
 	(*CreateNodeReq)(nil),    // 1: node.CreateNodeReq
@@ -646,29 +830,34 @@ var file_node_proto_goTypes = []any{
 	(*ListNodesReply)(nil),   // 4: node.ListNodesReply
 	(*GetNodeReq)(nil),       // 5: node.GetNodeReq
 	(*GetNodeReply)(nil),     // 6: node.GetNodeReply
-	(*DeleteNodeReq)(nil),    // 7: node.DeleteNodeReq
-	(*DeleteNodeReply)(nil),  // 8: node.DeleteNodeReply
-	(*HealthCheckReq)(nil),   // 9: node.HealthCheckReq
-	(*HealthCheckReply)(nil), // 10: node.HealthCheckReply
+	(*UpdateNodeReq)(nil),    // 7: node.UpdateNodeReq
+	(*UpdateNodeReply)(nil),  // 8: node.UpdateNodeReply
+	(*DeleteNodeReq)(nil),    // 9: node.DeleteNodeReq
+	(*DeleteNodeReply)(nil),  // 10: node.DeleteNodeReply
+	(*HealthCheckReq)(nil),   // 11: node.HealthCheckReq
+	(*HealthCheckReply)(nil), // 12: node.HealthCheckReply
 }
 var file_node_proto_depIdxs = []int32{
 	0,  // 0: node.ListNodesReply.nodes:type_name -> node.NodeInfo
 	0,  // 1: node.GetNodeReply.node:type_name -> node.NodeInfo
-	1,  // 2: node.Node.CreateNode:input_type -> node.CreateNodeReq
-	3,  // 3: node.Node.ListNodes:input_type -> node.ListNodesReq
-	5,  // 4: node.Node.GetNode:input_type -> node.GetNodeReq
-	7,  // 5: node.Node.DeleteNode:input_type -> node.DeleteNodeReq
-	9,  // 6: node.Node.HealthCheck:input_type -> node.HealthCheckReq
-	2,  // 7: node.Node.CreateNode:output_type -> node.CreateNodeReply
-	4,  // 8: node.Node.ListNodes:output_type -> node.ListNodesReply
-	6,  // 9: node.Node.GetNode:output_type -> node.GetNodeReply
-	8,  // 10: node.Node.DeleteNode:output_type -> node.DeleteNodeReply
-	10, // 11: node.Node.HealthCheck:output_type -> node.HealthCheckReply
-	7,  // [7:12] is the sub-list for method output_type
-	2,  // [2:7] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	0,  // 2: node.UpdateNodeReply.node:type_name -> node.NodeInfo
+	1,  // 3: node.Node.CreateNode:input_type -> node.CreateNodeReq
+	3,  // 4: node.Node.ListNodes:input_type -> node.ListNodesReq
+	5,  // 5: node.Node.GetNode:input_type -> node.GetNodeReq
+	7,  // 6: node.Node.UpdateNode:input_type -> node.UpdateNodeReq
+	9,  // 7: node.Node.DeleteNode:input_type -> node.DeleteNodeReq
+	11, // 8: node.Node.HealthCheck:input_type -> node.HealthCheckReq
+	2,  // 9: node.Node.CreateNode:output_type -> node.CreateNodeReply
+	4,  // 10: node.Node.ListNodes:output_type -> node.ListNodesReply
+	6,  // 11: node.Node.GetNode:output_type -> node.GetNodeReply
+	8,  // 12: node.Node.UpdateNode:output_type -> node.UpdateNodeReply
+	10, // 13: node.Node.DeleteNode:output_type -> node.DeleteNodeReply
+	12, // 14: node.Node.HealthCheck:output_type -> node.HealthCheckReply
+	9,  // [9:15] is the sub-list for method output_type
+	3,  // [3:9] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_node_proto_init() }
@@ -682,7 +871,7 @@ func file_node_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_node_proto_rawDesc), len(file_node_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

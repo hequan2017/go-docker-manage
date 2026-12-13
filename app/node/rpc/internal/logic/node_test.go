@@ -109,3 +109,39 @@ func TestHealthCheckUnixSocket(t *testing.T) {
 		t.Fatalf("unexpected reply: %+v", reply)
 	}
 }
+func TestNodeGPUFieldsCreateUpdateList(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSvc(t)
+	l := NewNodeLogic(ctx, s)
+	created, err := l.CreateNode(&pb.CreateNodeReq{
+		Name: "gpu-1", Host: "10.0.0.10", DockerApiUrl: "tcp://10.0.0.10:2375",
+		Description: "A100 节点", GpuModel: "A100", GpuCount: 8,
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := l.GetNode(&pb.GetNodeReq{Id: created.Id})
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Node.GpuModel != "A100" || got.Node.GpuCount != 8 {
+		t.Fatalf("node gpu = %+v", got.Node)
+	}
+	updated, err := l.UpdateNode(&pb.UpdateNodeReq{
+		Id: created.Id, Name: "gpu-1", DockerApiUrl: "tcp://10.0.0.11:2375",
+		Description: "升级节点", GpuModel: "H100", GpuCount: 4,
+	})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if updated.Node.GpuModel != "H100" || updated.Node.GpuCount != 4 {
+		t.Fatalf("updated = %+v", updated.Node)
+	}
+	list, err := l.ListNodes(&pb.ListNodesReq{})
+	if err != nil || len(list.Nodes) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	if _, err := l.CreateNode(&pb.CreateNodeReq{Name: "bad", DockerApiUrl: "tcp://x", GpuCount: -1}); err == nil {
+		t.Fatal("negative gpu count should fail")
+	}
+}

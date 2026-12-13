@@ -21,15 +21,21 @@ func NewUserInfoLogic(ctx context.Context, svcCtx *svc.ServiceContext) *UserInfo
 	return &UserInfoLogic{ctx: ctx, svcCtx: svcCtx, Logger: logx.WithContext(ctx)}
 }
 
-func (l *UserInfoLogic) UserInfo(in *pb.UserInfoReq) (*pb.UserInfoReply, error) {
-	var u model.User
-	if err := l.svcCtx.DB.First(&u, in.UserId).Error; err != nil {
-		return nil, status.Errorf(codes.NotFound, "用户 %d 不存在", in.UserId)
-	}
+func toUserInfo(u *model.User) *pb.UserInfoReply {
 	return &pb.UserInfoReply{
 		UserId:    u.ID,
 		Username:  u.Username,
 		Nickname:  u.Nickname,
 		CreatedAt: u.CreatedAt.Format("2006-01-02 15:04:05"),
-	}, nil
+		Role:      u.Role,
+		Status:    u.Status,
+	}
+}
+
+func (l *UserInfoLogic) UserInfo(in *pb.UserInfoReq) (*pb.UserInfoReply, error) {
+	var u model.User
+	if err := l.svcCtx.DB.First(&u, in.UserId).Error; err != nil {
+		return nil, status.Errorf(codes.NotFound, "用户 %d 不存在", in.UserId)
+	}
+	return toUserInfo(&u), nil
 }

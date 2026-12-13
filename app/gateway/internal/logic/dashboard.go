@@ -8,6 +8,8 @@ import (
 	"github.com/hequan2017/go-docker-manage/app/gateway/internal/types"
 	imagepb "github.com/hequan2017/go-docker-manage/app/image/rpc/pb"
 	nodepb "github.com/hequan2017/go-docker-manage/app/node/rpc/pb"
+	orderpb "github.com/hequan2017/go-docker-manage/app/order/rpc/pb"
+	userpb "github.com/hequan2017/go-docker-manage/app/user/rpc/pb"
 	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/mr"
 )
@@ -35,7 +37,10 @@ func (l *DashboardLogic) Stats() (*types.DashboardResp, error) {
 	imageErr := make([]bool, len(resp.Nodes))
 	tasks := make([]func(), 0, 2*len(resp.Nodes))
 	for i, n := range resp.Nodes {
-		briefs[i] = types.NodeBrief{Id: n.Id, Name: n.Name, Status: n.Status}
+		briefs[i] = types.NodeBrief{
+			Id: n.Id, Name: n.Name, Status: n.Status,
+			GpuModel: n.GpuModel, GpuCount: int(n.GpuCount),
+		}
 		tasks = append(tasks,
 			func() {
 				containers, err := l.svcCtx.ContainerRpc.ListContainers(l.ctx, &containerpb.ListContainersReq{NodeId: n.Id, All: true})
@@ -78,5 +83,21 @@ func (l *DashboardLogic) Stats() (*types.DashboardResp, error) {
 		out.ContainerRunning += b.Running
 		out.ImageTotal += b.Images
 	}
+
+	// 商业数据:用户数、套餐、订单与收入
+	if users, err := l.svcCtx.UserRpc.ListUsers(l.ctx, &userpb.ListUsersReq{Page: 1, PageSize: 1}); err == nil {
+		out.UserTotal = users.Total
+	} else {
+		l.Errorf("dashboard list users: %v", err)
+	}
+	stats, err := l.svcCtx.OrderRpc.OrderStats(l.ctx, &orderpb.OrderStatsReq{})
+	if err != nil {
+		return nil, err
+	}
+	out.PlanTotal = stats.PlanTotal
+	out.OrderTotal = stats.OrderTotal
+	out.RunningOrders = stats.RunningOrders
+	out.RevenueCents = stats.TotalRevenueCents
+	out.TodayRevenueCents = stats.TodayRevenueCents
 	return out, nil
 }
