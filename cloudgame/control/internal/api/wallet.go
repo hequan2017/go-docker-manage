@@ -95,7 +95,12 @@ type rechargeReq struct {
 }
 
 // handleRecharge 演示充值，直接入账并写流水。
+// 仅在 Wallet.DemoRecharge=true 时开放；生产环境关闭后统一返回 403（P0-4）。
 func (s *Server) handleRecharge(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.Wallet.DemoRecharge {
+		writeErr(w, CodeForbidden, "演示充值已关闭")
+		return
+	}
 	var req rechargeReq
 	if err := decodeJSON(r, &req); err != nil {
 		respondError(w, err)

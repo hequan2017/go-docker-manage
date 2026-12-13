@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "net/net_init.h"  // kInvalidSocket
 #include "net/net_util.h"
 
 namespace cg {
@@ -55,7 +56,8 @@ class WsClient {
  private:
   void ThreadMain();
   bool ConnectSocket(std::string* error);
-  bool Handshake(std::string* error);
+  // http_status 返回握手响应的 HTTP 状态码（0 表示没读到）；上层据此区分 401/403 不可恢复错误。
+  bool Handshake(std::string* error, int* http_status);
   void ReadLoop(int* code, std::string* reason);
   bool ProcessFrames(std::vector<uint8_t>* message, uint8_t* message_opcode, int* code, std::string* reason);
   bool SendFrame(uint8_t opcode, const void* payload, size_t len);

@@ -1,0 +1,68 @@
+# 云游戏控制面镜像：多阶段构建（golang:1.26 编译 -> Debian slim 运行）。
+#
+# 构建上下文必须是仓库根目录（整个仓库只有一个根 go.mod）：
+#   docker build -f cloudgame/deploy/Dockerfile.control -t cloudgame/control:latest .
+# compose 里已配置 context: ../..，直接用 compose 构建即可。
+#
+# 镜像内容：
+#   /app/control                    控制面二进制（纯 Go，CGO_ENABLED=0）
+#   /app/etc/control.yaml           容器专用配置（源文件 control.container.yaml）
+#   /app/cloudgame/web-player       静态播放页，由控制面 GET /player/ 托管
+#   /data                           SQLite 目录，由 compose 的 control-data 卷挂载
+#
+# 说明：控制面当前只读 YAML，不支持环境变量覆盖配置；容器内路径全部写死在
+# control.container.yaml 里，改配置需要改文件后重新构建镜像。
+
+FROM golang:1.26 AS builder
+
+# 模块代理；国内网络可在构建时覆盖 --build-arg GOPROXY=...
+ARG GOPROXY=https://goproxy.cn,direct
+# 纯 Go 依赖（glebarez/sqlite 走 modernc，无 CGO），交叉产物可直接跑在 slim 镜像里
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOPROXY=${GOPROXY}
+
+WORKDIR /src
+
+# 先只拷 go.mod/go.sum，命中依赖缓存层；改代码不会重复下载模块
+COPY go.mod go.sum ./
+RUN go mod download
+
+# 控制面只依赖 pkg/streamtoken 与本目录，不需要仓库里的 agent/admin-web 等组件
+COPY pkg ./pkg
+COPY cloudgame/control ./cloudgame/control
+
+RUN go build -trimpath -ldflags="-s -w" -o /out/control ./cloudgame/control
+
+FROM debian:bookworm-slim
+
+# 运行时时区（Go 直接读 TZ 环境变量，日志按本地时间输出）
+ENV TZ=Asia/Shanghai
+
+# ca-certificates：出网 HTTPS 需要；tzdata：提供时区数据；curl：给 compose healthcheck 用。
+# install 前加 DEBIAN_FRONTEND=noninteractive，避免 tzdata 的 debconf 弹窗把构建卡住。
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system app \
+ && useradd --system --gid app --home-dir /app --shell /usr/sbin/nologin app
+
+WORKDIR /app
+
+# 1) 控制面二进制
+COPY --from=builder /out/control ./control
+# 2) 容器专用配置：数据库 /data/control.db、播放页 /app/cloudgame/web-player、CORS 放行 8181
+COPY cloudgame/deploy/control.container.yaml ./etc/control.yaml
+# 3) Web 播放器静态页（纯 HTML/JS/CSS，没有构建步骤）
+COPY cloudgame/web-player ./cloudgame/web-player
+
+# /data 先建好并交给非 root 用户；命名卷首次创建时会继承这里的属主
+RUN mkdir -p /data && chown -R app:app /app /data
+
+USER app
+
+EXPOSE 8090
+
+# 配置路径固定在镜像内；临时排查可覆盖 CMD，例如 -f /app/etc/control.yaml
+ENTRYPOINT ["/app/control"]
+CMD ["-f", "etc/control.yaml"]

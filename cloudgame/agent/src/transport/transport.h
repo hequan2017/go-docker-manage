@@ -80,6 +80,9 @@ class ITransport {
   virtual void OnRemoteAnswer(const std::string& sdp, std::string* err) { (void)sdp; (void)err; }
   virtual void OnRemoteIce(const IceCandidateInfo& candidate, std::string* err) { (void)candidate; (void)err; }
   virtual void OnPeerJoined() {}
+  // 信令 peer-left：关闭当前会话的 PeerConnection（并复位 offer 状态），
+  // 保留工厂/线程，等待下一次 peer-joined 重新协商。UDP 路径忽略。
+  virtual void OnPeerLeft() {}
   // UDP 路径：player 的 client-ready 地址
   virtual bool SetPeerAddress(const std::string& host, uint16_t port, std::string* err) {
     (void)host; (void)port; (void)err; return true;

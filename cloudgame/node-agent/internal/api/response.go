@@ -27,8 +27,12 @@ const (
 	CodePoolNotConfigured = 40903
 	// CodeVMBusy 虚拟机正在创建/重置。
 	CodeVMBusy = 40904
+	// CodePreconditionFailed 缺少启动 guest agent 的前置条件（例如 guest 凭据）。
+	CodePreconditionFailed = 41200
 	// CodeInternal 服务器内部错误（含 Hyper-V 操作失败）。
 	CodeInternal = 50000
+	// CodeGatewayTimeout 等待 guest 内操作超时。
+	CodeGatewayTimeout = 50400
 )
 
 type response struct {
@@ -92,4 +96,16 @@ func errNotFound(format string, args ...any) error {
 
 func errConflict(code int, format string, args ...any) error {
 	return &apiError{code: code, msg: fmt.Sprintf(format, args...)}
+}
+
+func errPreconditionFailed(format string, args ...any) error {
+	return &apiError{code: CodePreconditionFailed, msg: fmt.Sprintf(format, args...)}
+}
+
+func errInternal(format string, args ...any) error {
+	return &apiError{code: CodeInternal, msg: fmt.Sprintf(format, args...)}
+}
+
+func errGatewayTimeout(format string, args ...any) error {
+	return &apiError{code: CodeGatewayTimeout, msg: fmt.Sprintf(format, args...)}
 }

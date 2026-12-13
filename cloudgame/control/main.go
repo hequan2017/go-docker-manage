@@ -27,6 +27,17 @@ func main() {
 	if err := c.Normalize(); err != nil {
 		logx.Must(err)
 	}
+	// 密钥优先取环境变量（CG_JWT_SECRET/CG_STREAM_SECRET/CG_NODE_TOKEN）；
+	// 生产环境仍是仓库默认值直接退出，非生产环境打 WARN 继续启动。
+	warnings, err := c.ApplyEnvOverrides()
+	if err != nil {
+		// 生产环境密钥校验失败必须阻止启动：只留一行原因，不打印调用栈。
+		logx.Error(err)
+		os.Exit(1)
+	}
+	for _, warning := range warnings {
+		logx.Errorf("[安全警告] %s", warning)
+	}
 
 	db, err := store.Open(c.DB.Path)
 	if err != nil {

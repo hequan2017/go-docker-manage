@@ -122,19 +122,31 @@ curl -s -X POST http://<signaling-ip>:8443/api/token \
 
 ### UDP 回退
 
-1. 收到 `stream-info` 后绑定本机 UDP 临时端口。
-2. 用 `connect()` 探路得到本机出口 IP（目标为 agent 的 host 或 signaling host），
-   发 `client-ready{host,port}`。
-3. 收流重组：乱序缓存、200ms 超时整帧丢弃、1s 节流请求关键帧、统计分片丢失与抖动。
-4. 视频进解码线程（H.264 → NV12），音频进 Opus/WASAPI。
+1. `ready` 后先绑定本机 UDP 临时端口（`-DCG_TRANSPORT=udp` 构建）。agent 可能先入房，
+   它发的 `stream-info` 会被信令丢弃；先绑端口可避免“等不到 stream-info → 永不发
+   client-ready”的握手挂起。
+2. 收到 `stream-info` 后才发 `client-ready{host,port}`（用 `connect()` 探路得到本机出口
+   IP，目标为 agent 的 host 或 signaling host）。媒体未到达前每 2s 重试，10s 仍无媒体则
+   停止重试并在标题提示（agent 重发 `stream-info` 或信令重连会重新触发握手）。
+3. 重复/延迟到达的 `stream-info` 幂等处理：媒体已建立时只更新叠层分辨率/码率，
+   不重建接收端（端口不变）；媒体尚未到达时重新开始 client-ready 握手。
+4. 收流重组：乱序缓存、200ms 超时整帧丢弃、1s 节流请求关键帧、统计分片丢失与抖动。
+5. 视频进解码线程（H.264 → NV12），音频进 Opus/WASAPI。
 
 ### 断线与 WS 关闭码
 
-- WS 客户端读上限 1 MiB；RFC6455 的 ping 与 JSON `ping` 都回 pong，文本/二进制帧分派。
+- WS 客户端读上限 1 MiB（与 signaling 的 `1 << 20` 对齐；读缓冲按“帧头 + 单次 recv 块”
+  计算，恰好 1 MiB 的合法消息不会误判超限）。RFC6455 的 ping 与 JSON `ping` 都回 pong，
+  文本/二进制帧分派。
 - 4001（重复登录）：停止自动重连，避免两个播放端互踢；标题提示“会话已在其他播放端登录”。
+- 401/403（令牌缺失或失效）：握手阶段即停止自动重连，提示重新获取令牌。
 - 4003（信令服务重启）：0.5s→5s 指数退避重连，恢复后重新 hello 并等待新的 offer。
 - 4004（协议错误）：停止自动重连并提示查看 player.log。
 - 其他异常关闭：按退避自动重连；重连成功后重建 PeerConnection。
+- WebRTC `peer-left` 或 ICE `failed`：清理当前 PeerConnection 并等待 agent 的新 offer；
+  每代（一次 ready 入房）最多自动重建 3 次，ICE 连通后预算恢复为 3，用尽后提示等待信令重连。
+- 早于 offer 到达的 `ice` 候选先入队，`SetRemoteDescription` 成功后统一 `AddIceCandidate`。
+- WS 断开时停掉 1s `stats` / 2s `ping` 定时器并清零统计窗口，重连后恢复。
 
 ## 热键
 

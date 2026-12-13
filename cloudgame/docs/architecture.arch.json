@@ -1,0 +1,353 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "云游戏平台架构",
+    "subtitle": "Windows GPU-P 节点 + WebRTC 串流 + 控制面/管理后台/双端登录",
+    "output": "cloudgame-architecture.html",
+    "quality_profile": "standard",
+    "views": [
+      {
+        "id": "session-path",
+        "label": "一次开玩",
+        "focus": [
+          "clients",
+          "control",
+          "nodeagent",
+          "vms",
+          "signaling"
+        ],
+        "note": "客户端建会话，控制面分配预热 VM 并拉起 agent，播放端通过信令完成 WebRTC 协商。"
+      },
+      {
+        "id": "admin-path",
+        "label": "运营与运维",
+        "focus": [
+          "admin",
+          "control",
+          "nodeagent",
+          "images"
+        ],
+        "note": "管理后台管理游戏/节点/镜像/部署任务，node-agent 维护 VM 池与差分盘。"
+      },
+      {
+        "id": "media-path",
+        "label": "媒体链路",
+        "focus": [
+          "vms",
+          "clients",
+          "signaling"
+        ],
+        "note": "画面与输入走 WebRTC 媒体通道，信令只交换 SDP/ICE。"
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "clients",
+      "type": "frontend",
+      "label": "用户端",
+      "sublabel": "Windows / macOS / Web 播放器",
+      "pos": [
+        40,
+        150
+      ],
+      "size": [
+        170,
+        80
+      ],
+      "tag": "登录 + 大厅 + 播放"
+    },
+    {
+      "id": "admin",
+      "type": "frontend",
+      "label": "管理后台",
+      "sublabel": "Vue3 + Element Plus",
+      "pos": [
+        40,
+        320
+      ],
+      "size": [
+        170,
+        64
+      ]
+    },
+    {
+      "id": "control",
+      "type": "backend",
+      "label": "control :8090",
+      "sublabel": "账号/游戏/会话/计费/镜像",
+      "pos": [
+        300,
+        150
+      ],
+      "size": [
+        190,
+        84
+      ],
+      "tag": "Go + SQLite"
+    },
+    {
+      "id": "db",
+      "type": "database",
+      "label": "SQLite",
+      "sublabel": "control.db",
+      "pos": [
+        300,
+        330
+      ],
+      "size": [
+        160,
+        62
+      ]
+    },
+    {
+      "id": "nodeagent",
+      "type": "backend",
+      "label": "node-agent :8091",
+      "sublabel": "VM 池 / 差分盘 / 软硬重置",
+      "pos": [
+        560,
+        120
+      ],
+      "size": [
+        190,
+        84
+      ],
+      "tag": "Windows 服务"
+    },
+    {
+      "id": "images",
+      "type": "database",
+      "label": "镜像库",
+      "sublabel": "L0 系统盘 / L1 游戏盘",
+      "pos": [
+        810,
+        120
+      ],
+      "size": [
+        160,
+        62
+      ]
+    },
+    {
+      "id": "vms",
+      "type": "cloud",
+      "label": "GPU-P 虚拟机",
+      "sublabel": "cg-agent + 游戏",
+      "pos": [
+        810,
+        260
+      ],
+      "size": [
+        170,
+        84
+      ],
+      "tag": "NVENC / WebRTC"
+    },
+    {
+      "id": "signaling",
+      "type": "messagebus",
+      "label": "signaling :8443",
+      "sublabel": "WS 房间 / SDP·ICE 中继",
+      "pos": [
+        560,
+        430
+      ],
+      "size": [
+        180,
+        66
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "用户侧",
+      "wraps": [
+        "clients",
+        "admin"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "控制面",
+      "wraps": [
+        "control",
+        "db"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "Windows GPU-P 节点",
+      "wraps": [
+        "nodeagent",
+        "images",
+        "vms"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "clients-to-control",
+      "from": "clients",
+      "to": "control",
+      "label": "REST / JWT",
+      "variant": "emphasis"
+    },
+    {
+      "id": "admin-to-control",
+      "from": "admin",
+      "to": "control",
+      "label": "管理 API",
+      "fromSide": "right",
+      "toSide": "left",
+      "via": [
+        [
+          255,
+          352
+        ],
+        [
+          255,
+          192
+        ]
+      ]
+    },
+    {
+      "id": "control-to-db",
+      "from": "control",
+      "to": "db",
+      "label": "GORM",
+      "fromSide": "bottom",
+      "toSide": "top"
+    },
+    {
+      "id": "control-to-nodeagent",
+      "from": "control",
+      "to": "nodeagent",
+      "label": "分配 / 拉起",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "id": "nodeagent-to-images",
+      "from": "nodeagent",
+      "to": "images",
+      "label": "差分盘",
+      "fromSide": "right",
+      "toSide": "left"
+    },
+    {
+      "id": "nodeagent-to-vms",
+      "from": "nodeagent",
+      "to": "vms",
+      "label": "PowerShell Direct",
+      "fromSide": "bottom",
+      "toSide": "left",
+      "via": [
+        [
+          655,
+          302
+        ],
+        [
+          810,
+          302
+        ]
+      ]
+    },
+    {
+      "id": "vms-to-signaling",
+      "from": "vms",
+      "to": "signaling",
+      "label": "agent WS",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "right",
+      "via": [
+        [
+          895,
+          520
+        ],
+        [
+          740,
+          520
+        ]
+      ]
+    },
+    {
+      "id": "clients-to-signaling",
+      "from": "clients",
+      "to": "signaling",
+      "label": "player WS",
+      "fromSide": "bottom",
+      "toSide": "left",
+      "via": [
+        [
+          260,
+          230
+        ],
+        [
+          260,
+          463
+        ],
+        [
+          560,
+          463
+        ]
+      ]
+    },
+    {
+      "id": "vms-to-clients",
+      "from": "vms",
+      "to": "clients",
+      "label": "WebRTC 媒体 / 输入",
+      "variant": "emphasis",
+      "fromSide": "right",
+      "toSide": "top",
+      "via": [
+        [
+          1030,
+          302
+        ],
+        [
+          1030,
+          70
+        ],
+        [
+          125,
+          70
+        ]
+      ]
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "控制面",
+      "items": [
+        "建会话、预授权、按分钟计费",
+        "签发 agent/player 串流令牌",
+        "镜像登记与批量重装任务"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "实时面",
+      "items": [
+        "WebRTC SRTP 媒体直连",
+        "signaling 只交换 SDP/ICE",
+        "DataChannel 上行键鼠/手柄"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Windows 节点",
+      "items": [
+        "预热池 + 差分盘秒级分配",
+        "软重置 <3s / 硬重置 <40s",
+        "NVENC 全显卡编码"
+      ]
+    }
+  ]
+}

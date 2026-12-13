@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hequan2017/go-docker-manage/cloudgame/control/internal/store"
+	"github.com/hequan2017/go-docker-manage/cloudgame/control/internal/stream"
 	"github.com/zeromicro/go-zero/core/logx"
 	"gorm.io/gorm"
 )
@@ -66,8 +67,13 @@ func (s *Server) nodeAgentTimeout() time.Duration {
 }
 
 // callNodeAgent 调用节点 node-agent；超时由配置 NodeAgent.TimeoutMs 控制。
-// 节点共享令牌通过 X-Node-Token 传递（node-agent 配置了 APIToken 时必需）。
 func (s *Server) callNodeAgent(ctx context.Context, method, agentURL, path string, payload any) (*nodeAgentResponse, error) {
+	return s.callNodeAgentWithTimeout(ctx, s.nodeAgentTimeout(), method, agentURL, path, payload)
+}
+
+// callNodeAgentWithTimeout 同上，但由调用方指定超时（launch 需要在 guest 内起进程，耗时更长）。
+// 节点共享令牌通过 X-Node-Token 传递（node-agent 配置了 APIToken 时必需，也接受 Bearer）。
+func (s *Server) callNodeAgentWithTimeout(ctx context.Context, timeout time.Duration, method, agentURL, path string, payload any) (*nodeAgentResponse, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(agentURL), "/") + path
 	var body io.Reader
 	if payload != nil {
@@ -88,7 +94,10 @@ func (s *Server) callNodeAgent(ctx context.Context, method, agentURL, path strin
 	if token := strings.TrimSpace(s.cfg.NodeAgent.Token); token != "" {
 		req.Header.Set("X-Node-Token", token)
 	}
-	client := &http.Client{Timeout: s.nodeAgentTimeout()}
+	if timeout <= 0 {
+		timeout = s.nodeAgentTimeout()
+	}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -178,9 +187,9 @@ func (s *Server) allocateSessionVM(ctx context.Context, agentURL string, st *sto
 	}, nil
 }
 
-// markSessionAllocating 记录 202 分配到的虚拟机名与预计时间。
+// markSessionVM 记录分配到的虚拟机名（200 预计时间传 0，202 传排队预计秒数）。
 // 条件更新失败说明会话已被停止/失败，调用方需要立即释放该虚拟机。
-func (s *Server) markSessionAllocating(st *store.Session, vmName string, estimated int) error {
+func (s *Server) markSessionVM(st *store.Session, vmName string, estimated int) error {
 	res := s.db.Model(&store.Session{}).
 		Where("id = ? AND status = ?", st.ID, store.SessionCreating).
 		Updates(map[string]any{
@@ -241,6 +250,112 @@ func (s *Server) markSessionRunning(st *store.Session, vmName string) error {
 	return nil
 }
 
+// launchPayload node-agent POST /api/vms/{vmName}/launch 请求体，字段见 docs/integration.md §2。
+type launchPayload struct {
+	SessionNo    string `json:"sessionNo"`
+	SignalingURL string `json:"signalingUrl"`
+	Token        string `json:"token"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	FPS          int    `json:"fps"`
+	BitrateKbps  int    `json:"bitrateKbps"`
+	GameID       string `json:"gameId"`
+	Force        bool   `json:"force"`
+}
+
+// launchResult node-agent launch 成功时的返回；already=true 表示同一 sessionNo 已在运行。
+type launchResult struct {
+	OK        bool   `json:"ok"`
+	Already   bool   `json:"already"`
+	VMName    string `json:"vmName"`
+	SessionNo string `json:"sessionNo"`
+	PID       int    `json:"pid"`
+}
+
+// launchAgentTimeout launch 需要在 guest 内启动进程，node-agent 默认等待 15 秒
+// （LaunchTimeoutSeconds），因此不能沿用分配/查询的短超时；取配置超时与 20 秒的较大值。
+func (s *Server) launchAgentTimeout() time.Duration {
+	timeout := s.nodeAgentTimeout()
+	if timeout < 20*time.Second {
+		timeout = 20 * time.Second
+	}
+	return timeout
+}
+
+// launchAgentOnVM 调用 node-agent 在已分配的虚拟机内拉起 cg-agent。
+// 未开启 NodeAgent/LaunchAgent 或没有虚拟机时直接跳过（返回 nil）。
+// 幂等由 node-agent 保证：同一 VM、同一 sessionNo 已运行会返回 already=true。
+func (s *Server) launchAgentOnVM(ctx context.Context, agentURL string, st *store.Session) error {
+	if !s.cfg.NodeAgent.Enabled || !s.cfg.NodeAgent.LaunchAgentEnabled() {
+		return nil
+	}
+	vmName := strings.TrimSpace(st.VMName)
+	if vmName == "" {
+		return errors.New("会话未分配虚拟机，无法拉起 guest agent")
+	}
+	token := strings.TrimSpace(st.AgentToken)
+	if token == "" {
+		return errors.New("会话缺少 agent 令牌，无法拉起 guest agent")
+	}
+	tier, ok := stream.ResolveTier(st.Quality)
+	if !ok {
+		tier, _ = stream.ResolveTier(stream.DefaultTier)
+	}
+	payload := launchPayload{
+		SessionNo:    st.SessionNo,
+		SignalingURL: s.cfg.Signaling.BaseURL,
+		Token:        token,
+		Width:        tier.Width,
+		Height:       tier.Height,
+		FPS:          tier.FPS,
+		BitrateKbps:  tier.BitrateKbps,
+		GameID:       strconv.FormatInt(st.GameID, 10),
+	}
+	timeout := s.launchAgentTimeout()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	path := "/api/vms/" + url.PathEscape(vmName) + "/launch"
+	res, err := s.callNodeAgentWithTimeout(callCtx, timeout, http.MethodPost, agentURL, path, payload)
+	if err != nil {
+		return fmt.Errorf("请求节点拉起 guest agent 失败: %w", err)
+	}
+	if res.Status < 200 || res.Status >= 300 {
+		return fmt.Errorf("节点拉起 guest agent 失败（HTTP %d）：%s", res.Status, nodeAgentMessage(res.Body))
+	}
+	result, err := parseLaunchResult(res.Body)
+	if err != nil {
+		return err
+	}
+	logx.Infof("会话 %s 的虚拟机 %s 已拉起 guest agent：pid=%d already=%v", st.SessionNo, vmName, result.PID, result.Already)
+	return nil
+}
+
+// parseLaunchResult 解析 node-agent 的 launch 响应：兼容统一信封 {code,msg,data} 与直接返回 {ok,...}。
+func parseLaunchResult(body []byte) (*launchResult, error) {
+	var env nodeAgentEnvelope
+	if err := json.Unmarshal(body, &env); err == nil && (env.Code != 0 || env.Msg != "" || len(env.Data) > 0) {
+		if env.Code != 0 {
+			msg := strings.TrimSpace(env.Msg)
+			if msg == "" {
+				msg = "未知错误"
+			}
+			return nil, fmt.Errorf("节点拉起 guest agent 失败（code=%d）：%s", env.Code, msg)
+		}
+		var out launchResult
+		if len(env.Data) > 0 && string(env.Data) != "null" {
+			if err := json.Unmarshal(env.Data, &out); err != nil {
+				return nil, fmt.Errorf("解析节点 launch 结果失败: %w", err)
+			}
+		}
+		return &out, nil
+	}
+	var out launchResult
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("节点 launch 响应不是合法 JSON: %w", err)
+	}
+	return &out, nil
+}
+
 // failCreatingSession 把创建中的会话置为 failed 并释放节点并发；
 // 条件更新保证与 stop/kill 并发时只释放一次。
 func (s *Server) failCreatingSession(sessionID int64, reason string) {
@@ -290,7 +405,7 @@ func (s *Server) failCreatingSession(sessionID int64, reason string) {
 	if !changed {
 		return
 	}
-	logx.Errorf("会话 %s 分配虚拟机失败：%s", out.SessionNo, reason)
+	logx.Errorf("会话 %s 创建失败：%s", out.SessionNo, reason)
 	s.releaseVMAsync(out.NodeID, out.VMName)
 }
 
@@ -312,7 +427,8 @@ func (s *Server) pollVMReady(sessionID int64, agentURL, vmName string) {
 	deadline := time.Now().Add(timeout)
 	for {
 		var st store.Session
-		if err := s.db.Select("id", "session_no", "status", "node_id", "vm_name").First(&st, sessionID).Error; err != nil {
+		if err := s.db.Select("id", "session_no", "status", "node_id", "vm_name", "agent_token", "game_id", "quality").
+			First(&st, sessionID).Error; err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
 				logx.Errorf("轮询会话 %d 失败: %v", sessionID, err)
 			}
@@ -327,6 +443,13 @@ func (s *Server) pollVMReady(sessionID int64, agentURL, vmName string) {
 		if err == nil {
 			switch state {
 			case nodeVMStateReady, nodeVMStateAllocated:
+				// 虚拟机就绪后先在 guest 内拉起 agent，成功才置 running 开始计费；
+				// 失败由 failCreatingSession 统一回滚（置 failed、释放 VM、节点并发减一）。
+				if launchErr := s.launchAgentOnVM(context.Background(), agentURL, &st); launchErr != nil {
+					s.failCreatingSession(sessionID, launchErr.Error())
+					logx.Errorf("会话 %s 拉起 guest agent 失败：%v", st.SessionNo, launchErr)
+					return
+				}
 				ok, markErr := s.markSessionRunningByID(sessionID, vmName)
 				if markErr != nil {
 					logx.Errorf("会话 %s 置 running 失败: %v", st.SessionNo, markErr)
@@ -455,8 +578,40 @@ func sessionEstimatedReadySeconds(st *store.Session) int {
 	return remain
 }
 
-// handleAdminNodePool 代理节点 node-agent 的 GET /api/pool，原样返回其 JSON。
-// 超时 3 秒；节点未配置 agentUrl 或上游失败统一返回 502。
+// nodePoolView 节点池代理的合并视图：pool 来自 GET /api/pool 的 data，
+// items/total 来自 GET /api/vms 的 data，管理端可一次拿到汇总与逐台明细。
+type nodePoolView struct {
+	Pool  json.RawMessage `json:"pool"`
+	Items json.RawMessage `json:"items"`
+	Total int             `json:"total"`
+}
+
+// fetchNodeAgentData 调用 node-agent 并解出统一信封 {code,msg,data} 中的 data。
+// HTTP 非 2xx、业务码非 0、响应不是 JSON 都转成中文错误，供上层拼 502 原因。
+func (s *Server) fetchNodeAgentData(ctx context.Context, agentURL, path, what string) (json.RawMessage, error) {
+	res, err := s.callNodeAgentWithTimeout(ctx, 3*time.Second, http.MethodGet, agentURL, path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("请求%s失败：%w", what, err)
+	}
+	if res.Status < 200 || res.Status >= 300 {
+		return nil, fmt.Errorf("%s返回 HTTP %d：%s", what, res.Status, nodeAgentMessage(res.Body))
+	}
+	var env nodeAgentEnvelope
+	if err := json.Unmarshal(res.Body, &env); err != nil {
+		return nil, fmt.Errorf("%s响应不是合法 JSON: %w", what, err)
+	}
+	if env.Code != 0 {
+		return nil, fmt.Errorf("%s失败（code=%d）：%s", what, env.Code, env.Msg)
+	}
+	if len(env.Data) == 0 || string(env.Data) == "null" {
+		return json.RawMessage("{}"), nil
+	}
+	return env.Data, nil
+}
+
+// handleAdminNodePool 合并代理节点 node-agent 的 GET /api/pool 与 GET /api/vms，
+// 返回 {pool,items,total}：pool 为池汇总，items/total 为单台虚拟机明细。
+// 两个请求并发发出、各自 3 秒超时；节点未配置 agentUrl 或任一上游失败统一返回 502 中文原因。
 func (s *Server) handleAdminNodePool(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r)
 	if err != nil {
@@ -480,32 +635,51 @@ func (s *Server) handleAdminNodePool(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, agentURL+"/api/pool", nil)
-	if err != nil {
-		writeErr(w, CodeBadGateway, "构造节点池请求失败: "+err.Error())
+
+	type fetchResult struct {
+		data json.RawMessage
+		err  error
+	}
+	poolCh := make(chan fetchResult, 1)
+	vmsCh := make(chan fetchResult, 1)
+	go func() {
+		data, err := s.fetchNodeAgentData(ctx, agentURL, "/api/pool", "节点虚拟机池")
+		poolCh <- fetchResult{data: data, err: err}
+	}()
+	go func() {
+		data, err := s.fetchNodeAgentData(ctx, agentURL, "/api/vms", "节点虚拟机列表")
+		vmsCh <- fetchResult{data: data, err: err}
+	}()
+	poolRes, vmsRes := <-poolCh, <-vmsCh
+	if poolRes.err != nil {
+		writeErr(w, CodeBadGateway, poolRes.err.Error())
 		return
 	}
-	req.Header.Set("Accept", "application/json")
-	if token := strings.TrimSpace(s.cfg.NodeAgent.Token); token != "" {
-		req.Header.Set("X-Node-Token", token)
-	}
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
-	if err != nil {
-		writeErr(w, CodeBadGateway, "请求节点虚拟机池失败: "+err.Error())
+	if vmsRes.err != nil {
+		writeErr(w, CodeBadGateway, vmsRes.err.Error())
 		return
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		writeErr(w, CodeBadGateway, "读取节点虚拟机池失败: "+err.Error())
+
+	var page struct {
+		Items json.RawMessage `json:"items"`
+		Total int             `json:"total"`
+	}
+	if err := json.Unmarshal(vmsRes.data, &page); err != nil {
+		writeErr(w, CodeBadGateway, "解析节点虚拟机列表失败: "+err.Error())
 		return
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeErr(w, CodeBadGateway, fmt.Sprintf("节点虚拟机池返回 HTTP %d：%s", resp.StatusCode, nodeAgentMessage(body)))
+	items := page.Items
+	if len(items) == 0 || string(items) == "null" {
+		items = json.RawMessage("[]")
+	}
+	var list []json.RawMessage
+	if err := json.Unmarshal(items, &list); err != nil {
+		writeErr(w, CodeBadGateway, "节点虚拟机列表 items 不是数组")
 		return
 	}
-	// 原样透传 node-agent 的 JSON，不重新包装成控制面的 {code,msg,data}。
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	total := page.Total
+	if total <= 0 {
+		total = len(list)
+	}
+	writeOK(w, nodePoolView{Pool: poolRes.data, Items: items, Total: total})
 }

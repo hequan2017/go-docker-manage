@@ -1,0 +1,87 @@
+# 云游戏控制面「容器专用」配置（镜像内路径：/app/etc/control.yaml）。
+#
+# 与 cloudgame/control/etc/control.yaml 的区别：
+#   1. 数据库固定到 /data/control.db（compose 把 control-data 卷挂到 /data）；
+#   2. 播放页固定到 /app/cloudgame/web-player（Dockerfile.control 已打进镜像）；
+#   3. CORS 放行管理后台容器端口 8181；
+#   4. Signaling.BaseURL 改成浏览器可达的宿主机地址。
+#
+# 重要：控制面目前只读 YAML，不支持环境变量覆盖（没有 OverrideFromEnv）。
+# 下面所有密钥都是开发占位值，生产必须改本文件后重新构建镜像；
+# 习惯上对应的环境变量名是 CONTROL_JWT_SECRET / CONTROL_STREAM_SECRET / CONTROL_NODE_TOKEN，
+# 但当前版本不会读取它们，写在这里只是约定命名，勿指望 compose 的 environment 能生效。
+
+Name: cloudgame-control
+ListenOn: 0.0.0.0:8090
+
+DB:
+  # 容器内绝对路径；由 compose 的 control-data 卷持久化。改成别的路径会丢历史数据。
+  Path: /data/control.db
+
+Auth:
+  # 管理端/客户端 JWT 的 HS256 密钥。生产替换：openssl rand -hex 32
+  Secret: "dev-control-jwt-secret"
+  # 7 天
+  ExpireSeconds: 604800
+
+Signaling:
+  # 只用于下发给客户端的 ws 地址，控制面不主动连 signaling。
+  # 必须是「浏览器能访问到」的地址：容器内 ws://signaling:8443/ws 浏览器解析不了；
+  # 本机调试用 127.0.0.1，局域网/公网改成 ws://<宿主机IP或域名>:8443/ws。
+  BaseURL: "ws://127.0.0.1:8443/ws"
+
+Stream:
+  # 必须与 signaling.container.yaml 的 Auth.Secret 完全一致，否则 agent/player 令牌校验失败。
+  # 生产替换：openssl rand -hex 32
+  Secret: "dev-stream-secret"
+  # 预授权窗口（分钟）：创建会话时校验余额 ≥ 该时长的费用
+  PreAuthorizeMinutes: 30
+  # agent/player 令牌有效期（秒）
+  TokenTTLSeconds: 7200
+
+NodeAgent:
+  # Windows 节点上 node-agent 轮询任务/回报结果的共享令牌（请求头 X-Node-Token）。
+  # 生产替换；节点不在容器内，这里只是校验对端令牌。
+  Token: "dev-node-token"
+  # 容器化后节点是仓库外的 Windows 机器，默认保持“创建即 running”的手动拉起方式；
+  # 需要接入 node-agent 预热池时改 true，并确保节点地址在管理后台里可达。
+  Enabled: false
+  ImageID: win11-base
+  TimeoutMs: 5000
+  PollIntervalMs: 2000
+  ReadyTimeoutSeconds: 90
+
+WebPlayer:
+  # 镜像内绝对路径（Dockerfile.control 已 COPY cloudgame/web-player 到这里），
+  # 访问 http://<host>:8090/player/ 即可打开播放器调试页。
+  Dir: /app/cloudgame/web-player
+
+CORS:
+  # 管理后台容器端口。后台经 nginx 同源反代 /api，本身不触发跨域；
+  # 这里放行是给「直接打开 8090 或从 8181 直连 API 调试」的场景。
+  # 用 IP/域名访问时把实际来源一并加进来，例如 http://192.168.1.10:8181
+  AllowedOrigins:
+    - "http://localhost:8181"
+    - "http://127.0.0.1:8181"
+
+IceServers:
+  # 下发给播放端的 STUN；生产自建 TURN 时替换 urls 并补 username/credential。
+  - urls:
+      - "stun:stun.l.google.com:19302"
+
+BootstrapAdmin:
+  # 首次启动创建/提升的管理员；已存在时不会覆盖密码。
+  # 生产替换 password，或第一次登录后在后台修改。
+  Username: admin
+  Password: admin123
+
+Seed:
+  # 演示账号：demo / demo123，余额 ¥200（分）。生产建议 EnableDemo: false。
+  EnableDemo: true
+  DemoUsername: demo
+  DemoPassword: demo123
+  DemoBalanceCents: 20000
+
+Log:
+  # 输出到 stdout，docker logs 直接看
+  Mode: console

@@ -89,6 +89,11 @@ export const adminApi = {
   // 健康检查是 TCP 探测，给它比普通请求更长的超时
   healthNode: (nodeId) =>
     http.post('/admin/nodes/' + enc(nodeId) + '/health', null, { timeout: 15000 }),
+  // 节点池：控制面代理 node-agent 的 GET /api/pool，返回 ready/allocated/上限与池明细。
+  // 控制面未接入（agentUrl 为空）或代理失败时统一返回 502；错误交给调用方在抽屉里展示，
+  // 这里保持 silent，避免页面刷新时重复弹全局提示。
+  nodePool: (nodeId) =>
+    http.get('/admin/nodes/' + enc(nodeId) + '/pool', { timeout: 12000, silent: true }),
 
   // 镜像（PC Farm）：kind = system | game；列表支持 kind / status 过滤。
   // 自动刷新会传 { silent: true }，避免控制面短暂不可用时每 5 秒弹一次错误提示。
@@ -109,8 +114,11 @@ export const adminApi = {
 
   // 会话
   // 会话列表默认只返回最近 50 条，这里显式取上限 200 条，便于状态统计
-  sessions: (status) =>
-    http.get('/admin/sessions', { params: { limit: 200, ...(status ? { status } : {}) } }),
+  sessions: (status, options = {}) =>
+    http.get('/admin/sessions', {
+      params: { limit: 200, ...(status ? { status } : {}) },
+      ...options,
+    }),
   killSession: (sessionId) => http.post('/admin/sessions/' + enc(sessionId) + '/kill'),
   agentCommand: (sessionId) =>
     http.get('/admin/sessions/' + enc(sessionId) + '/agent-command'),

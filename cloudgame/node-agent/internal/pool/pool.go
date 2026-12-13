@@ -466,6 +466,21 @@ func (p *Pool) List() []VM {
 	return list
 }
 
+// Get 返回单台虚拟机快照；不存在时 ok=false。
+func (p *Pool) Get(name string) (VM, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return VM{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	vm, ok := p.vms[name]
+	if !ok {
+		return VM{}, false
+	}
+	return *vm, true
+}
+
 // Status 供控制面心跳使用的节点状态。
 func (p *Pool) Status() (activeSessions, capacity int, status string) {
 	s := p.Stats()

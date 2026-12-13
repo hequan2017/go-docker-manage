@@ -1,0 +1,58 @@
+# 云游戏信令服务镜像：多阶段构建（golang:1.26 编译 -> Debian slim 运行）。
+#
+# 构建上下文必须是仓库根目录：
+#   docker build -f cloudgame/deploy/Dockerfile.signaling -t cloudgame/signaling:latest .
+# compose 里已配置 context: ../..，直接用 compose 构建即可。
+#
+# 镜像内容：
+#   /app/signaling                   信令二进制（WebSocket 中继）
+#   /app/etc/signaling.yaml          容器专用配置（源文件 signaling.container.yaml）
+#
+# 说明：signaling 只读 YAML，不支持环境变量覆盖；端口与密钥都写死在容器配置里。
+# 房间状态保存在进程内存，单副本运行，重启会断开在线会话。
+
+FROM golang:1.26 AS builder
+
+ARG GOPROXY=https://goproxy.cn,direct
+ENV CGO_ENABLED=0 \
+    GOOS=linux \
+    GOPROXY=${GOPROXY}
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+# signaling 只依赖 pkg/streamtoken 与本目录
+COPY pkg ./pkg
+COPY app/signaling ./app/signaling
+
+RUN go build -trimpath -ldflags="-s -w" -o /out/signaling ./app/signaling
+
+FROM debian:bookworm-slim
+
+# 运行时时区（Go 直接读 TZ 环境变量）
+ENV TZ=Asia/Shanghai
+
+# tzdata/证书；curl 只服务于 compose healthcheck（/healthz）。
+# DEBIAN_FRONTEND=noninteractive 避免 tzdata 的 debconf 弹窗把构建卡住。
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system app \
+ && useradd --system --gid app --home-dir /app --shell /usr/sbin/nologin app
+
+WORKDIR /app
+
+COPY --from=builder /out/signaling ./signaling
+# 容器专用配置：监听 8443、令牌密钥与控制面 Stream.Secret 对齐（生产必须替换）
+COPY cloudgame/deploy/signaling.container.yaml ./etc/signaling.yaml
+
+RUN chown -R app:app /app
+
+USER app
+
+EXPOSE 8443
+
+ENTRYPOINT ["/app/signaling"]
+CMD ["-f", "etc/signaling.yaml"]

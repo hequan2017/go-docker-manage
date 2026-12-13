@@ -1,18 +1,27 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { adminApi } from '../api'
 import AppIcon from '../components/AppIcon.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { asList } from '../utils/data'
-import { durationText, formatDateTime, money, qualityLabel } from '../utils/format'
+import { durationText, formatDateTime, money, qualityLabel, statusMeta } from '../utils/format'
 
 const loading = ref(false)
 const sessions = ref([])
 const statusFilter = ref('')
 const keyword = ref('')
 const killingId = ref(null)
+const fetchedAt = ref(0)
+const nowTs = ref(Date.now())
+
+// 默认 5 秒拉一次；只要存在 creating 会话就切到 2 秒，尽快看到实例分配结果。
+const REFRESH_INTERVAL_MS = 5000
+const CREATING_REFRESH_INTERVAL_MS = 2000
+let inFlight = false
+let refreshTimer = null
+let clockTimer = null
 
 const STATUS_FILTERS = [
   { value: '', label: '全部' },
@@ -33,6 +42,8 @@ const counts = computed(() => {
   return map
 })
 
+const hasCreating = computed(() => (counts.value.creating || 0) > 0)
+
 const filteredSessions = computed(() => {
   const key = keyword.value.trim().toLowerCase()
   return sessions.value.filter((session) => {
@@ -42,6 +53,8 @@ const filteredSessions = computed(() => {
       session.sessionNo,
       session.gameName,
       session.nodeName,
+      session.vmName,
+      session.agentKey,
       session.username,
       session.userName,
       session.id,
@@ -69,16 +82,51 @@ function canKill(row) {
   return row.status !== 'closed' && row.status !== 'failed'
 }
 
-async function load() {
-  if (loading.value) return
-  loading.value = true
+// estimatedReadySeconds 是控制面返回时的剩余秒数；用本地时钟继续倒数，避免页面看起来“停住”。
+function creatingRemaining(row) {
+  const base = Number(row?.estimatedReadySeconds) || 0
+  if (base <= 0) return 0
+  const elapsed = fetchedAt.value ? Math.max(0, Math.floor((nowTs.value - fetchedAt.value) / 1000)) : 0
+  return Math.max(0, base - elapsed)
+}
+
+function creatingHint(row) {
+  if (!row || row.status !== 'creating') return ''
+  const remain = creatingRemaining(row)
+  if (remain > 0) return '预计 ' + durationText(remain) + '后就绪'
+  if ((Number(row.estimatedReadySeconds) || 0) > 0) return '预计即将就绪，正在等待实例'
+  return '等待实例就绪'
+}
+
+async function load({ silent = false } = {}) {
+  if (inFlight) return
+  inFlight = true
+  if (!silent) loading.value = true
   try {
-    sessions.value = asList(await adminApi.sessions())
+    const data = await adminApi.sessions(undefined, silent ? { silent: true } : {})
+    sessions.value = asList(data)
+    fetchedAt.value = Date.now()
   } catch (error) {
-    // 提示由 axios 拦截器统一处理
+    // 手动刷新由 axios 拦截器提示；自动刷新保持静默，避免控制面抖动时反复弹窗。
   } finally {
-    loading.value = false
+    inFlight = false
+    if (!silent) loading.value = false
   }
+}
+
+function scheduleRefresh() {
+  if (refreshTimer) clearTimeout(refreshTimer)
+  const delay = hasCreating.value ? CREATING_REFRESH_INTERVAL_MS : REFRESH_INTERVAL_MS
+  refreshTimer = setTimeout(async () => {
+    if (!document.hidden) await load({ silent: true })
+    scheduleRefresh()
+  }, delay)
+}
+
+function handleVisibility() {
+  if (document.hidden) return
+  load({ silent: true })
+  scheduleRefresh()
 }
 
 async function kill(row) {
@@ -111,6 +159,7 @@ const commandSession = ref(null)
 const commandLoading = ref(false)
 const commandText = ref('')
 const commandMeta = ref(null)
+const commandError = ref('')
 
 // agent 启动命令接口可能返回纯字符串，也可能返回 {command, token, wsUrl, expiresAt}。
 function extractCommand(data) {
@@ -138,18 +187,39 @@ function extractCommand(data) {
   return { text, meta: Object.keys(meta).length ? meta : null }
 }
 
+// 以列表中的最新状态为准，避免抽屉打开后会话状态变化导致仍可复制命令。
+const commandStatus = computed(() => {
+  const current = sessions.value.find((item) => item.id === commandSession.value?.id)
+  return current?.status || commandSession.value?.status || ''
+})
+
+const commandStatusLabel = computed(() => statusMeta('session', commandStatus.value).label)
+
+const canCopyCommand = computed(
+  () =>
+    commandStatus.value === 'running' &&
+    Boolean(commandText.value) &&
+    !commandLoading.value &&
+    !commandError.value,
+)
+
 async function showCommand(row) {
+  if (row.status !== 'running') {
+    ElMessage.info('仅运行中的会话可取启动命令，创建中请等待实例就绪')
+    return
+  }
   commandSession.value = row
   commandVisible.value = true
   commandText.value = ''
   commandMeta.value = null
+  commandError.value = ''
   commandLoading.value = true
   try {
     const result = extractCommand(await adminApi.agentCommand(row.id))
     commandText.value = result.text
     commandMeta.value = result.meta
   } catch (error) {
-    commandText.value = '# 获取启动命令失败：' + (error.bizMessage || '未知错误')
+    commandError.value = '获取启动命令失败：' + (error.bizMessage || '未知错误')
   } finally {
     commandLoading.value = false
   }
@@ -172,7 +242,12 @@ function fallbackCopy(text) {
 }
 
 async function copyCommand() {
-  if (!commandText.value) return
+  if (!canCopyCommand.value) {
+    if (commandStatus.value !== 'running') {
+      ElMessage.warning('仅运行中的会话可复制启动命令')
+    }
+    return
+  }
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(commandText.value)
@@ -185,17 +260,30 @@ async function copyCommand() {
   fallbackCopy(commandText.value)
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  scheduleRefresh()
+  clockTimer = setInterval(() => {
+    nowTs.value = Date.now()
+  }, 1000)
+  document.addEventListener('visibilitychange', handleVisibility)
+})
+
+onBeforeUnmount(() => {
+  if (refreshTimer) clearTimeout(refreshTimer)
+  if (clockTimer) clearInterval(clockTimer)
+  document.removeEventListener('visibilitychange', handleVisibility)
+})
 </script>
 
 <template>
   <div class="page">
     <PageHeader
       title="会话管理"
-      subtitle="查看全部串流会话、强制结束异常会话，或为节点取 agent 启动命令"
+      subtitle="查看全部串流会话、实例 VM 与创建进度，强制结束异常会话，或为运行中的节点取 agent 启动命令"
     >
       <template #actions>
-        <el-button :loading="loading" @click="load">
+        <el-button :loading="loading" @click="load()">
           <AppIcon name="refresh" :size="16" />
           <span class="btn-text">刷新</span>
         </el-button>
@@ -204,7 +292,7 @@ onMounted(load)
 
     <section class="surface panel">
       <div class="toolbar">
-        <el-input v-model="keyword" placeholder="搜索会话号 / 游戏 / 用户 / 节点" clearable class="search-input">
+        <el-input v-model="keyword" placeholder="搜索会话号 / 游戏 / 用户 / 节点 / VM" clearable class="search-input">
           <template #prefix>
             <AppIcon name="search" :size="15" />
           </template>
@@ -218,9 +306,14 @@ onMounted(load)
           />
         </el-select>
         <span class="muted small">
-          运行中 {{ counts.running || 0 }} 路 · 欠费 {{ counts.arrears || 0 }} 路 · 共 {{ sessions.length }} 条
+          运行中 {{ counts.running || 0 }} 路 · 创建中 {{ counts.creating || 0 }} 路 · 欠费
+          {{ counts.arrears || 0 }} 路 · 共 {{ sessions.length }} 条
         </span>
         <div class="spacer" />
+        <span class="muted small auto-refresh" :title="hasCreating ? '有创建中会话，自动刷新缩短为 2 秒' : '无创建中会话，每 5 秒自动刷新'">
+          <span class="live-dot" :class="{ fast: hasCreating }"></span>
+          自动刷新 {{ hasCreating ? '2s' : '5s' }}{{ hasCreating ? '（有会话创建中）' : '' }}
+        </span>
       </div>
 
       <el-table v-loading="loading" :data="filteredSessions" style="width: 100%">
@@ -235,7 +328,7 @@ onMounted(load)
             {{ userLabel(row) }}
           </template>
         </el-table-column>
-        <el-table-column label="游戏 / 节点" min-width="155">
+        <el-table-column label="游戏 / 节点" min-width="150">
           <template #default="{ row }">
             <div class="cell-stack">
               <b>{{ row.gameName || ('游戏 #' + row.gameId) }}</b>
@@ -243,9 +336,21 @@ onMounted(load)
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="90">
+        <el-table-column label="实例 VM" min-width="145">
           <template #default="{ row }">
-            <StatusTag kind="session" :value="row.status" />
+            <span v-if="row.vmName" class="mono vm-name" :title="row.vmName">{{ row.vmName }}</span>
+            <span v-else-if="row.status === 'creating'" class="muted small">分配中…</span>
+            <span v-else class="muted small">—</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" min-width="130">
+          <template #default="{ row }">
+            <div class="status-cell">
+              <StatusTag kind="session" :value="row.status" />
+              <span v-if="row.status === 'creating'" class="creating-hint">
+                {{ creatingHint(row) }}
+              </span>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="画质" width="80">
@@ -271,10 +376,29 @@ onMounted(load)
             {{ formatDateTime(row.startedAt || row.createdAt) }}
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="180" fixed="right">
+        <el-table-column label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <div class="row-actions">
-              <el-button link type="primary" @click="showCommand(row)">启动命令</el-button>
+              <el-button v-if="row.status === 'creating'" link type="info" disabled>
+                等待实例就绪
+              </el-button>
+              <el-tooltip
+                v-else
+                :disabled="row.status === 'running'"
+                content="仅运行中的会话可取启动命令"
+                placement="top"
+              >
+                <span class="action-wrap">
+                  <el-button
+                    link
+                    type="primary"
+                    :disabled="row.status !== 'running'"
+                    @click="showCommand(row)"
+                  >
+                    启动命令
+                  </el-button>
+                </span>
+              </el-tooltip>
               <el-button
                 link
                 type="danger"
@@ -305,25 +429,37 @@ onMounted(load)
           show-icon
           title="命令包含 agent 令牌，请勿外泄；该命令需在对应 Windows 节点上以实例用户执行。"
         />
-        <div v-if="commandMeta" class="command-meta">
-          <div v-if="commandMeta.wsUrl || commandMeta.url" class="meta-row">
+        <el-alert
+          v-if="commandStatus !== 'running'"
+          type="info"
+          :closable="false"
+          show-icon
+          :title="'会话当前为「' + commandStatusLabel + '」状态，仅运行中的会话可复制启动命令；创建中请等待实例就绪。'"
+        />
+        <el-alert v-if="commandError" type="error" :title="commandError" :closable="false" show-icon />
+        <div v-if="commandMeta || commandSession?.vmName" class="command-meta">
+          <div v-if="commandSession?.vmName" class="meta-row">
+            <span class="muted small">实例 VM</span>
+            <span class="mono">{{ commandSession.vmName }}</span>
+          </div>
+          <div v-if="commandMeta?.wsUrl || commandMeta?.url" class="meta-row">
             <span class="muted small">信令地址</span>
             <span class="mono">{{ commandMeta.wsUrl || commandMeta.url }}</span>
           </div>
-          <div v-if="commandMeta.token || commandMeta.agentToken" class="meta-row">
+          <div v-if="commandMeta?.token || commandMeta?.agentToken" class="meta-row">
             <span class="muted small">agent 令牌</span>
             <span class="mono token">{{ commandMeta.token || commandMeta.agentToken }}</span>
           </div>
-          <div v-if="commandMeta.expiresAt" class="meta-row">
+          <div v-if="commandMeta?.expiresAt" class="meta-row">
             <span class="muted small">过期时间</span>
             <span>{{ formatDateTime(commandMeta.expiresAt) }}</span>
           </div>
         </div>
-        <pre class="code-view">{{ commandText }}</pre>
+        <pre v-if="commandText" class="code-view">{{ commandText }}</pre>
       </div>
       <template #footer>
         <el-button @click="commandVisible = false">关闭</el-button>
-        <el-button type="primary" :disabled="!commandText || commandLoading" @click="copyCommand">
+        <el-button type="primary" :disabled="!canCopyCommand" @click="copyCommand">
           <AppIcon name="copy" :size="15" />
           <span class="btn-text">复制命令</span>
         </el-button>
@@ -338,17 +474,58 @@ onMounted(load)
 }
 
 .search-input {
-  width: 280px;
+  width: 300px;
 }
 
 .status-select {
   width: 170px;
 }
 
+.auto-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.14);
+}
+
+.live-dot.fast {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.16);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
 .session-no {
   font-family: 'SFMono-Regular', Consolas, monospace;
   font-size: 12.5px;
   color: var(--ink-800);
+}
+
+.vm-name {
+  display: inline-block;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  color: var(--ink-700);
 }
 
 .cell-stack {
@@ -373,6 +550,23 @@ onMounted(load)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.creating-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warning);
+}
+
+.action-wrap {
+  display: inline-flex;
 }
 
 .command-body {
@@ -409,7 +603,7 @@ onMounted(load)
   word-break: break-all;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   .search-input {
     width: 100%;
   }

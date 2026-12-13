@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
@@ -236,6 +238,9 @@ class PeerObserver : public webrtc::PeerConnectionObserver {
 }  // namespace
 
 struct WebRtcTransport::Impl {
+  // ICE failed 后最多重建 PeerConnection 的次数（退避 1s / 2s / 4s）
+  static constexpr int kMaxIceRebuilds = 3;
+
   StreamDescriptor descriptor;
   TransportCallbacks callbacks;
   std::vector<IceServerConfig> ice_servers;
@@ -243,7 +248,19 @@ struct WebRtcTransport::Impl {
   bool started = false;
   bool threads_started = false;
   std::atomic<bool> closed{false};
-  bool offer_created = false;
+
+  // 以下会话状态只在 WebRTC signaling 线程上读写（Teardown 通过 signaling_mutex 串行化）。
+  bool offer_created = false;  // 是否已为当前会话发过 offer（peer-left/重建时复位）
+  int pc_generation = 0;       // PeerConnection 世代号，用于丢弃过期的 ICE 重建任务
+
+  // 串行化“对 signaling 线程的 Post/Invoke”与 Teardown：
+  // 避免 answer/ice 恰好在 Teardown 之后到达时，把任务投给已停止的线程并永久等待（P1-3）。
+  std::mutex signaling_mutex;
+
+  // ICE 失败重建：独立线程做指数退避等待（libwebrtc 各 milestone 的 PostDelayedTask 签名不一致）
+  std::thread ice_retry_thread;
+  std::atomic<int> ice_retry_count{0};
+  std::atomic<bool> ice_retry_running{false};
 
   std::unique_ptr<rtc::Thread> network_thread;
   std::unique_ptr<rtc::Thread> worker_thread;
@@ -265,6 +282,10 @@ struct WebRtcTransport::Impl {
   std::shared_ptr<EncoderCounters> counters = std::make_shared<EncoderCounters>();
   std::shared_ptr<EncoderRegistry> registry = std::make_shared<EncoderRegistry>();
 
+  // 保护发送/音频线程会读取的源与轨道指针：ICE 重建会在 signaling 线程替换 audio_track，
+  // 而音频线程同时在 PushPcm，必须用锁复制一份引用后再使用（避免 scoped_refptr 竞争）。
+  mutable std::mutex track_mutex;
+
   mutable std::mutex mutex;
   int64_t window_start_ms = 0;
   uint64_t last_frames = 0;
@@ -273,11 +294,66 @@ struct WebRtcTransport::Impl {
   uint64_t last_samples = 0;
   bool warned_no_audio_sink = false;
 
+  // 在 signaling 线程同步/异步执行任务；线程未运行或传输已关闭时返回 false。
+  bool InvokeOnSignalingThread(std::function<void()> task);
+  bool PostOnSignalingThread(std::function<void()> task);
+  void ClosePeerConnectionOnSignalingThread();
   void CreatePeerConnectionOnSignalingThread(bool* ok, std::string* error);
   void CreateOfferOnSignalingThread();
+  void PrepareOfferOnSignalingThread();
+  void RebuildPeerConnectionOnSignalingThread(const char* reason);
+  void ScheduleIceRebuildOnSignalingThread();
+  void JoinIceRetryThread();
   void PublishIceState(webrtc::PeerConnectionInterface::IceConnectionState state);
   void Teardown();
 };
+
+bool WebRtcTransport::Impl::InvokeOnSignalingThread(std::function<void()> task) {
+  std::lock_guard<std::mutex> lock(signaling_mutex);
+  if (closed.load() || !threads_started || !signaling_thread || !signaling_thread->IsRunning()) return false;
+  if (signaling_thread->IsCurrent()) {
+    task();
+    return true;
+  }
+  // 用 lambda 包一层：不同 milestone 的 Invoke 形参可能是 std::function 或右值 AnyInvocable。
+  signaling_thread->Invoke<void>(RTC_FROM_HERE, [task = std::move(task)]() { task(); });
+  return true;
+}
+
+bool WebRtcTransport::Impl::PostOnSignalingThread(std::function<void()> task) {
+  std::lock_guard<std::mutex> lock(signaling_mutex);
+  if (closed.load() || !threads_started || !signaling_thread || !signaling_thread->IsRunning()) return false;
+  signaling_thread->PostTask(RTC_FROM_HERE, [task = std::move(task)]() { task(); });
+  return true;
+}
+
+// 关闭当前 PeerConnection 并复位会话状态；调用方必须已持有 signaling_mutex 且运行在 signaling 线程。
+void WebRtcTransport::Impl::ClosePeerConnectionOnSignalingThread() {
+  if (input_channel) {
+    input_channel->UnregisterObserver();
+    input_channel->Close();
+    input_channel = nullptr;
+  }
+  if (input_fast_channel) {
+    input_fast_channel->UnregisterObserver();
+    input_fast_channel->Close();
+    input_fast_channel = nullptr;
+  }
+  if (video_track) video_track->set_enabled(false);
+  video_track = nullptr;
+  {
+    std::lock_guard<std::mutex> track_lock(track_mutex);
+    if (audio_track) audio_track->set_enabled(false);
+    audio_track = nullptr;
+  }
+  if (pc) pc->Close();
+  pc = nullptr;
+  input_observer.reset();
+  input_fast_observer.reset();
+  peer_observer.reset();
+  offer_created = false;
+  ++pc_generation;
+}
 
 void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std::string* error) {
   // 轨道在 signaling 线程创建，避免工厂内部的线程断言
@@ -286,7 +362,10 @@ void WebRtcTransport::Impl::CreatePeerConnectionOnSignalingThread(bool* ok, std:
     *error = "创建视频轨道失败";
     return;
   }
-  audio_track = ExternalAudioTrack::Create("cg-audio", audio_source);
+  {
+    std::lock_guard<std::mutex> track_lock(track_mutex);
+    audio_track = ExternalAudioTrack::Create("cg-audio", audio_source);
+  }
 
   webrtc::PeerConnectionInterface::RTCConfiguration config;
   config.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
@@ -388,7 +467,11 @@ void WebRtcTransport::Impl::CreateOfferOnSignalingThread() {
         CG_LOG_INFO("本地 offer 已生成（%zu 字节），经信令发送", sdp.size());
         if (callbacks.on_local_offer) callbacks.on_local_offer(sdp);
       },
-      [](webrtc::RTCError error) { CG_LOG_ERROR("创建 offer 失败: %s", error.message()); });
+      [this](webrtc::RTCError error) {
+        // 允许后续 peer-joined 再试：否则一次 CreateOffer 失败会让会话永久停在“等 offer”。
+        offer_created = false;
+        CG_LOG_ERROR("创建 offer 失败（下次 peer-joined 会重试）: %s", error.message());
+      });
 
   pc->CreateOffer(observer.get(), options);
 }
@@ -403,24 +486,133 @@ void WebRtcTransport::Impl::PublishIceState(webrtc::PeerConnectionInterface::Ice
       break;
     case webrtc::PeerConnectionInterface::kIceConnectionConnected:
       CG_LOG_INFO("ICE: connected");
+      ice_retry_count.store(0);
       break;
     case webrtc::PeerConnectionInterface::kIceConnectionCompleted:
       CG_LOG_INFO("ICE: completed（P2P 打洞完成）");
+      ice_retry_count.store(0);
       break;
     case webrtc::PeerConnectionInterface::kIceConnectionDisconnected:
       CG_LOG_WARN("ICE: disconnected（等待恢复）");
       break;
     case webrtc::PeerConnectionInterface::kIceConnectionFailed:
       CG_LOG_ERROR("ICE: failed（候选对不可达，检查防火墙/UDP 放行与 ICE 配置）");
-      if (callbacks.on_closed) callbacks.on_closed("ICE 连接失败");
+      // 不再直接退出进程：按指数退避重建 PeerConnection，最多 kMaxIceRebuilds 次，
+      // 连续失败后才通过 on_closed 让上层退出（P0-2）。
+      ScheduleIceRebuildOnSignalingThread();
       break;
     case webrtc::PeerConnectionInterface::kIceConnectionClosed:
-      CG_LOG_INFO("ICE: closed");
-      if (callbacks.on_closed) callbacks.on_closed("PeerConnection 已关闭");
+      // 本端 Teardown/重建也会触发 closed，不能当成致命错误。
+      // 复位 offer 标记（PeerConnection 已不可用），下一次 peer-joined 会重建并重新协商。
+      offer_created = false;
+      CG_LOG_INFO("ICE: closed（本端关闭或重建触发，已复位 offer，等待下一次 peer-joined）");
       break;
     default:
       break;
   }
+}
+
+// 每次 peer-joined 都可能需要一次新的协商：PC 仍可用时按 offer_created 幂等，
+// PC 已 closed/failed 时先重建，避免旧 PC 把新的 answer/ice 全吃掉（P0-2）。
+void WebRtcTransport::Impl::PrepareOfferOnSignalingThread() {
+  if (closed.load() || !factory) return;
+
+  const bool pc_usable =
+      pc && pc->signaling_state() != webrtc::PeerConnectionInterface::kClosed &&
+      pc->ice_connection_state() != webrtc::PeerConnectionInterface::kIceConnectionFailed &&
+      pc->ice_connection_state() != webrtc::PeerConnectionInterface::kIceConnectionClosed;
+
+  if (pc_usable) {
+    if (offer_created) {
+      CG_LOG_INFO("已有进行中的 offer，忽略重复的 peer-joined（等待 answer/ICE）");
+      return;
+    }
+    CreateOfferOnSignalingThread();
+    return;
+  }
+
+  CG_LOG_INFO("PeerConnection 不可用（%s），先重建再发起协商", pc ? "已关闭或 ICE failed" : "尚未创建");
+  ClosePeerConnectionOnSignalingThread();
+  bool ok = false;
+  std::string error;
+  CreatePeerConnectionOnSignalingThread(&ok, &error);
+  if (!ok) {
+    CG_LOG_ERROR("为对端重建 PeerConnection 失败: %s", error.c_str());
+    return;
+  }
+  CreateOfferOnSignalingThread();
+}
+
+void WebRtcTransport::Impl::RebuildPeerConnectionOnSignalingThread(const char* reason) {
+  if (closed.load() || !factory) return;
+  CG_LOG_WARN("重建 PeerConnection（原因: %s）", reason);
+  ClosePeerConnectionOnSignalingThread();
+  bool ok = false;
+  std::string error;
+  CreatePeerConnectionOnSignalingThread(&ok, &error);
+  if (!ok) {
+    CG_LOG_ERROR("重建 PeerConnection 失败: %s", error.c_str());
+    return;
+  }
+  // 重建后重新发 offer，player 会带着新的 answer/ice 回来。
+  CreateOfferOnSignalingThread();
+}
+
+// ICE failed：指数退避（1s/2s/4s）后重建 PeerConnection，最多 kMaxIceRebuilds 次。
+void WebRtcTransport::Impl::ScheduleIceRebuildOnSignalingThread() {
+  if (closed.load()) return;
+  if (ice_retry_running.exchange(true)) {
+    CG_LOG_WARN("ICE 重建已在进行中，忽略重复的 failed 回调");
+    return;
+  }
+
+  const int attempt = ice_retry_count.load() + 1;
+  if (attempt > kMaxIceRebuilds) {
+    ice_retry_running.store(false);
+    CG_LOG_ERROR("ICE 连续失败 %d 次且重建无效，请求退出", kMaxIceRebuilds);
+    if (callbacks.on_closed) callbacks.on_closed("ICE 连接失败（已重建 3 次仍不可达）");
+    return;
+  }
+  ice_retry_count.store(attempt);
+  const int delay_ms = 1000 << (attempt - 1);
+  const int generation = pc_generation;
+
+  if (ice_retry_thread.joinable()) ice_retry_thread.join();
+  // 上一轮线程退出时会把标记清掉（join 之后才返回），这里重新置位，避免并发 failed 回调再起一轮。
+  ice_retry_running.store(true);
+  ice_retry_thread = std::thread([this, attempt, delay_ms, generation]() {
+    const int64_t deadline = win::NowMs() + delay_ms;
+    while (!closed.load() && win::NowMs() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!closed.load()) {
+      InvokeOnSignalingThread([this, attempt, generation]() {
+        if (closed.load()) return;
+        if (generation != pc_generation) {
+          CG_LOG_INFO("PeerConnection 已被其他流程重建，放弃本次 ICE 重建");
+          return;
+        }
+        if (pc && (pc->ice_connection_state() == webrtc::PeerConnectionInterface::kIceConnectionConnected ||
+                   pc->ice_connection_state() == webrtc::PeerConnectionInterface::kIceConnectionCompleted)) {
+          CG_LOG_INFO("ICE 已自行恢复，取消本次重建");
+          return;
+        }
+        CG_LOG_WARN("ICE 失败后重建 PeerConnection（第 %d/%d 次）", attempt, kMaxIceRebuilds);
+        RebuildPeerConnectionOnSignalingThread("ICE 连接失败");
+      });
+    }
+    ice_retry_running.store(false);
+  });
+}
+
+void WebRtcTransport::Impl::JoinIceRetryThread() {
+  if (!ice_retry_thread.joinable()) return;
+  if (ice_retry_thread.get_id() == std::this_thread::get_id()) {
+    // 防御：万一从重试线程自身进入 Teardown，不能 join 自己
+    ice_retry_thread.detach();
+    return;
+  }
+  ice_retry_thread.join();
 }
 
 WebRtcTransport::WebRtcTransport() : impl_(std::make_unique<Impl>()) {}
@@ -443,6 +635,10 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
   im.callbacks = std::move(callbacks);
   im.window_start_ms = win::NowMs();
   im.closed.store(false);
+  im.offer_created = false;
+  im.pc_generation = 0;
+  im.ice_retry_count.store(0);
+  im.ice_retry_running.store(false);
 
   im.network_thread = rtc::Thread::CreateWithSocketServer();
   im.worker_thread = rtc::Thread::Create();
@@ -482,13 +678,20 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
   }
 
   // 视频源/音频源是引用计数对象，可在任意线程创建；Track 在 signaling 线程创建（见下）
-  im.video_source = CapturedVideoSource::Create();
-  im.audio_source = PcmAudioSource::Create();
+  {
+    std::lock_guard<std::mutex> track_lock(im.track_mutex);
+    im.video_source = CapturedVideoSource::Create();
+    im.audio_source = PcmAudioSource::Create();
+  }
 
   bool ok = false;
   std::string pc_error;
-  im.signaling_thread->Invoke<void>(RTC_FROM_HERE,
-                                    [&im, &ok, &pc_error]() { im.CreatePeerConnectionOnSignalingThread(&ok, &pc_error); });
+  if (!im.InvokeOnSignalingThread(
+          [&im, &ok, &pc_error]() { im.CreatePeerConnectionOnSignalingThread(&ok, &pc_error); })) {
+    *err = "WebRTC signaling 线程未就绪";
+    im.Teardown();
+    return false;
+  }
   if (!ok) {
     *err = pc_error.empty() ? "创建 PeerConnection 失败" : pc_error;
     im.Teardown();
@@ -506,35 +709,42 @@ bool WebRtcTransport::Start(const StreamDescriptor& descriptor, TransportCallbac
 
 void WebRtcTransport::Impl::Teardown() {
   closed.store(true);
+  // 先停 ICE 退避线程：它只观察 closed，不会再向 signaling 线程投递任务。
+  JoinIceRetryThread();
 
-  // 只有线程确实启动、且 PC 存在时才 Invoke（对未启动线程 Invoke 会永久阻塞）
-  if (threads_started && signaling_thread && pc) {
-    signaling_thread->Invoke<void>(RTC_FROM_HERE, [this]() {
-      if (input_channel) {
-        input_channel->UnregisterObserver();
-        input_channel->Close();
+  {
+    // 与 Invoke/Post 共用同一把锁，保证不会把任务投给已停止的 signaling 线程（否则 Invoke 永久等待）。
+    std::lock_guard<std::mutex> lock(signaling_mutex);
+    if (threads_started && signaling_thread && signaling_thread->IsRunning()) {
+      if (signaling_thread->IsCurrent()) {
+        ClosePeerConnectionOnSignalingThread();
+      } else {
+        signaling_thread->Invoke<void>(RTC_FROM_HERE, [this]() { ClosePeerConnectionOnSignalingThread(); });
       }
-      if (input_fast_channel) {
-        input_fast_channel->UnregisterObserver();
-        input_fast_channel->Close();
+    } else {
+      // 线程未启动/已停止：回调不会再触发，直接释放引用。
+      input_channel = nullptr;
+      input_fast_channel = nullptr;
+      pc = nullptr;
+      input_observer.reset();
+      input_fast_observer.reset();
+      peer_observer.reset();
+      video_track = nullptr;
+      {
+        std::lock_guard<std::mutex> track_lock(track_mutex);
+        audio_track = nullptr;
       }
-      if (video_track) video_track->set_enabled(false);
-      if (audio_track) audio_track->set_enabled(false);
-      if (pc) pc->Close();
-    });
+      offer_created = false;
+      ++pc_generation;
+    }
   }
 
-  input_channel = nullptr;
-  input_fast_channel = nullptr;
-  input_observer.reset();
-  input_fast_observer.reset();
-  pc = nullptr;
-  peer_observer.reset();
-  video_track = nullptr;
-  audio_track = nullptr;
-  video_source = nullptr;
-  audio_source = nullptr;
-  factory = nullptr;
+  {
+    std::lock_guard<std::mutex> track_lock(track_mutex);
+    video_source = nullptr;
+    audio_source = nullptr;
+    factory = nullptr;
+  }
 
   if (threads_started) {
     if (signaling_thread) signaling_thread->Stop();
@@ -545,19 +755,26 @@ void WebRtcTransport::Impl::Teardown() {
   signaling_thread.reset();
   worker_thread.reset();
   network_thread.reset();
+  ice_retry_count.store(0);
+  ice_retry_running.store(false);
   started = false;
 }
 
 void WebRtcTransport::Stop() {
   Impl& im = *impl_;
-  if (!im.started && !im.threads_started && !im.pc) return;
+  if (!im.started && !im.threads_started && !im.pc && !im.ice_retry_thread.joinable()) return;
   im.Teardown();
   CG_LOG_INFO("WebRTC 传输已停止");
 }
 
 bool WebRtcTransport::PushFrame(const CapturedFrame& frame, std::string* err) {
   Impl& im = *impl_;
-  if (!im.started || !im.video_source) {
+  rtc::scoped_refptr<CapturedVideoSource> video_source;
+  {
+    std::lock_guard<std::mutex> track_lock(im.track_mutex);
+    video_source = im.video_source;
+  }
+  if (!im.started || !video_source) {
     *err = "WebRTC 传输未启动";
     return false;
   }
@@ -582,14 +799,19 @@ bool WebRtcTransport::PushFrame(const CapturedFrame& frame, std::string* err) {
                                        .set_timestamp_us(win::NowUs())
                                        .set_rotation(webrtc::kVideoRotation_0)
                                        .build();
-  im.video_source->PushFrame(video_frame);
+  video_source->PushFrame(video_frame);
   return true;
 }
 
 void WebRtcTransport::PushAudio(const int16_t* pcm, int frames) {
   Impl& im = *impl_;
-  if (!im.started || !im.audio_track || !pcm || frames <= 0) return;
-  im.audio_track->PushPcm(pcm, frames);
+  rtc::scoped_refptr<ExternalAudioTrack> audio_track;
+  {
+    std::lock_guard<std::mutex> track_lock(im.track_mutex);
+    audio_track = im.audio_track;
+  }
+  if (!im.started || !audio_track || !pcm || frames <= 0) return;
+  audio_track->PushPcm(pcm, frames);
 }
 
 void WebRtcTransport::ForceKeyframe() { impl_->registry->ForceKeyframe(); }
@@ -606,12 +828,13 @@ bool WebRtcTransport::SetTargetFps(int fps) {
 
 void WebRtcTransport::OnRemoteAnswer(const std::string& sdp, std::string* err) {
   Impl& im = *impl_;
-  if (!im.signaling_thread || !im.pc) {
-    *err = "PeerConnection 未就绪，无法设置 answer";
-    return;
-  }
   std::string local_error;
-  im.signaling_thread->Invoke<void>(RTC_FROM_HERE, [&im, &sdp, &local_error]() {
+  const bool invoked = im.InvokeOnSignalingThread([&im, &sdp, &local_error]() {
+    if (!im.pc) {
+      // 重建窗口内到达的旧 answer：丢弃即可，新 PC 会等 player 对新 offer 的 answer。
+      local_error = "PeerConnection 尚未就绪，已忽略本次 answer";
+      return;
+    }
     webrtc::SdpParseError parse_error;
     std::unique_ptr<webrtc::SessionDescriptionInterface> description(
         webrtc::CreateSessionDescription(webrtc::SdpType::kAnswer, sdp, &parse_error));
@@ -624,17 +847,21 @@ void WebRtcTransport::OnRemoteAnswer(const std::string& sdp, std::string* err) {
         [](const std::string& error) { CG_LOG_ERROR("%s", error.c_str()); });
     im.pc->SetRemoteDescription(observer.get(), description.release());
   });
-  if (!local_error.empty()) *err = local_error;
+  if (!invoked) {
+    if (err) *err = "传输已停止，无法设置 answer";
+    return;
+  }
+  if (!local_error.empty() && err) *err = local_error;
 }
 
 void WebRtcTransport::OnRemoteIce(const IceCandidateInfo& candidate, std::string* err) {
   Impl& im = *impl_;
-  if (!im.signaling_thread || !im.pc) {
-    *err = "PeerConnection 未就绪，无法添加 candidate";
-    return;
-  }
   std::string local_error;
-  im.signaling_thread->Invoke<void>(RTC_FROM_HERE, [&im, &candidate, &local_error]() {
+  const bool invoked = im.InvokeOnSignalingThread([&im, &candidate, &local_error]() {
+    if (!im.pc) {
+      local_error = "PeerConnection 尚未就绪，已忽略本次 candidate";
+      return;
+    }
     webrtc::SdpParseError parse_error;
     std::unique_ptr<webrtc::IceCandidateInterface> ice(
         webrtc::CreateIceCandidate(candidate.sdp_mid, candidate.sdp_mline_index, candidate.candidate, &parse_error));
@@ -646,13 +873,39 @@ void WebRtcTransport::OnRemoteIce(const IceCandidateInfo& candidate, std::string
       local_error = "AddIceCandidate 失败";
     }
   });
-  if (!local_error.empty()) *err = local_error;
+  if (!invoked) {
+    if (err) *err = "传输已停止，无法添加 candidate";
+    return;
+  }
+  if (!local_error.empty() && err) *err = local_error;
 }
 
 void WebRtcTransport::OnPeerJoined() {
   Impl& im = *impl_;
-  if (!im.started || !im.signaling_thread) return;
-  im.signaling_thread->PostTask(RTC_FROM_HERE, [&im]() { im.CreateOfferOnSignalingThread(); });
+  if (!im.started) {
+    CG_LOG_DEBUG("传输未启动，忽略 peer-joined");
+    return;
+  }
+  im.ice_retry_count.store(0);  // 新对端：重置 ICE 重建计数
+  if (!im.PostOnSignalingThread([&im]() {
+        if (im.closed.load()) return;
+        im.PrepareOfferOnSignalingThread();
+      })) {
+    CG_LOG_WARN("对端加入时 WebRTC 传输正在关闭，忽略本次协商");
+  }
+}
+
+void WebRtcTransport::OnPeerLeft() {
+  Impl& im = *impl_;
+  if (!im.started) return;
+  im.ice_retry_count.store(0);
+  if (!im.PostOnSignalingThread([&im]() {
+        if (im.closed.load()) return;
+        CG_LOG_INFO("peer-left：关闭当前 PeerConnection 并复位 offer_created，等待下一次 peer-joined");
+        im.ClosePeerConnectionOnSignalingThread();
+      })) {
+    CG_LOG_WARN("peer-left 时 WebRTC 传输正在关闭，忽略");
+  }
 }
 
 TransportStats WebRtcTransport::stats() const {
@@ -681,7 +934,12 @@ TransportStats WebRtcTransport::stats() const {
   im.last_samples = samples;
   im.window_start_ms = now;
 
-  if (im.descriptor.audio && im.audio_track && im.audio_track->sink_count() == 0 && !im.warned_no_audio_sink) {
+  bool audio_without_sink = false;
+  {
+    std::lock_guard<std::mutex> track_lock(im.track_mutex);
+    audio_without_sink = im.descriptor.audio && im.audio_track && im.audio_track->sink_count() == 0;
+  }
+  if (audio_without_sink && !im.warned_no_audio_sink) {
     im.warned_no_audio_sink = true;
     CG_LOG_WARN("WebRTC 尚未注册音频 sink（AudioRtpSender 未接管外部音轨），音频可能无法发送");
   }

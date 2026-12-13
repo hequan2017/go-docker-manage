@@ -25,8 +25,9 @@ const (
 
 // 节点状态。
 const (
-	NodeOnline  = "online"
-	NodeOffline = "offline"
+	NodeOnline   = "online"
+	NodeDegraded = "degraded" // 节点可服务但部分能力异常（node-agent 心跳上报），不参与新会话调度
+	NodeOffline  = "offline"
 )
 
 // 镜像类型：system 为系统母盘，game 为游戏层增量盘（父盘必须是 system）。
@@ -139,22 +140,28 @@ func (Game) TableName() string { return "games" }
 
 // Node 串流节点；active_sessions 是当前并发路数，必须小于 capacity 才能分配新会话。
 type Node struct {
-	ID        int64  `gorm:"primaryKey;autoIncrement" json:"id"`
-	Name      string `gorm:"uniqueIndex;size:64;not null" json:"name"`
+	ID   int64  `gorm:"primaryKey;autoIncrement" json:"id"`
+	Name string `gorm:"uniqueIndex;size:64;not null" json:"name"`
+	// AgentKey node-agent 的节点标识（对应其配置 NodeID，如 node-1）；心跳接口按它定位节点。
+	// 允许为空；非空时的唯一性由管理端 handler 校验（SQLite 唯一索引无法容纳多个空串）。
+	AgentKey  string `gorm:"column:agent_key;size:64;index" json:"agentKey"`
 	Region    string `gorm:"size:32;index" json:"region"`
 	Host      string `gorm:"size:128" json:"host"`
 	AgentPort int    `gorm:"not null;default:0" json:"agentPort"`
 	// AgentURL 节点 node-agent 的 HTTP 地址，例如 http://10.0.0.8:9100；
 	// 为空表示该节点未接入虚拟机池，创建会话时保持旧行为。
-	AgentURL        string     `gorm:"column:agent_url;size:255" json:"agentUrl"`
-	Status          string     `gorm:"size:16;not null;default:online;index" json:"status"`
-	Capacity        int        `gorm:"not null;default:8" json:"capacity"`
-	ActiveSessions  int        `gorm:"not null;default:0" json:"activeSessions"`
-	GPUModel        string     `gorm:"column:gpu_model;size:64" json:"gpuModel"`
-	GPUCount        int        `gorm:"column:gpu_count;not null;default:1" json:"gpuCount"`
-	LastHeartbeatAt *time.Time `json:"lastHeartbeatAt"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	AgentURL string `gorm:"column:agent_url;size:255" json:"agentUrl"`
+	Status   string `gorm:"size:16;not null;default:online;index" json:"status"`
+	Capacity int    `gorm:"not null;default:8" json:"capacity"`
+	// ActiveSessions 控制面权威并发（预占 + 运行中），只由 reserveNode/settleAndClose 修改。
+	ActiveSessions int `gorm:"not null;default:0" json:"activeSessions"`
+	// ReportedActiveSessions node-agent 心跳上报的已分配 VM 数，仅用于对账展示，不参与调度。
+	ReportedActiveSessions int        `gorm:"column:reported_active_sessions;not null;default:0" json:"reportedActiveSessions"`
+	GPUModel               string     `gorm:"column:gpu_model;size:64" json:"gpuModel"`
+	GPUCount               int        `gorm:"column:gpu_count;not null;default:1" json:"gpuCount"`
+	LastHeartbeatAt        *time.Time `json:"lastHeartbeatAt"`
+	CreatedAt              time.Time  `json:"createdAt"`
+	UpdatedAt              time.Time  `json:"updatedAt"`
 }
 
 func (Node) TableName() string { return "nodes" }

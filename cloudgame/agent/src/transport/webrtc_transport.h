@@ -32,6 +32,7 @@ class WebRtcTransport : public ITransport {
   void OnRemoteAnswer(const std::string& sdp, std::string* err) override;
   void OnRemoteIce(const IceCandidateInfo& candidate, std::string* err) override;
   void OnPeerJoined() override;
+  void OnPeerLeft() override;
   bool SetIceServers(const std::vector<IceServerConfig>& servers) override;
 
   TransportStats stats() const override;

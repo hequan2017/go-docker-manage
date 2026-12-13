@@ -75,6 +75,34 @@ func validDeployStatus(status string) bool {
 	}
 }
 
+// validateDeployTarget 校验部署任务的目标是否可执行（P1-7）：
+//   - 节点必须 online，offline/degraded 节点领不到任务，下发只会以 failed 收场；
+//   - 镜像必须 ready，building/deprecated 镜像不允许下发；
+//   - action 与镜像类型匹配：reinstall 换 system 母盘、update 升级 game 层、reset 对任意 ready 镜像可用。
+//
+// 校验失败统一返回 409，让管理端明确知道是状态冲突而不是参数错误。
+func validateDeployTarget(node *store.Node, img *store.Image, action string) error {
+	if node.Status != store.NodeOnline {
+		return errConflict("节点 %s 当前状态为 %s，只有 online 节点可以下发部署任务", node.Name, node.Status)
+	}
+	if img.Status != store.ImageReady {
+		return errConflict("镜像 %s 当前状态为 %s，只有 ready 镜像可以下发部署任务", img.Name, img.Status)
+	}
+	switch action {
+	case store.DeployActionReinstall:
+		if img.Kind != store.ImageSystem {
+			return errConflict("reinstall 只能用于 system 系统母盘，镜像 %s 的类型为 %s", img.Name, img.Kind)
+		}
+	case store.DeployActionUpdate:
+		if img.Kind != store.ImageGame {
+			return errConflict("update 只能用于 game 游戏层镜像，镜像 %s 的类型为 %s", img.Name, img.Kind)
+		}
+	case store.DeployActionReset:
+		// reset 对任意 ready 镜像都可用。
+	}
+	return nil
+}
+
 // deployTaskPayload 管理端创建部署任务请求。
 type deployTaskPayload struct {
 	NodeID  *int64  `json:"nodeId"`
@@ -163,6 +191,10 @@ func (s *Server) handleAdminCreateDeployTask(w http.ResponseWriter, r *http.Requ
 		respondError(w, err)
 		return
 	}
+	if err := validateDeployTarget(&node, &img, action); err != nil {
+		respondError(w, err)
+		return
+	}
 
 	var task store.DeployTask
 	err := s.db.Transaction(func(tx *gorm.DB) error {
@@ -232,6 +264,19 @@ func (s *Server) handleAdminRetryDeployTask(w http.ResponseWriter, r *http.Reque
 			writeErr(w, CodeNotFound, "任务对应的节点不存在，无法重试")
 			return
 		}
+		respondError(w, err)
+		return
+	}
+	var img store.Image
+	if err := s.db.First(&img, task.ImageID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeErr(w, CodeConflict, "任务对应的镜像已不存在，无法重试")
+			return
+		}
+		respondError(w, err)
+		return
+	}
+	if err := validateDeployTarget(&node, &img, task.Action); err != nil {
 		respondError(w, err)
 		return
 	}

@@ -53,6 +53,9 @@ struct WebRtcCallbacks {
   std::function<void(const std::string& name)> on_decoder;
   // ICE 连通状态（true=connected/completed）；App 用它决定是否可以请求关键帧
   std::function<void(bool connected)> on_ice_connected;
+  // ICE failed（不可恢复）：App 应清理 PeerConnection 并等待 agent 的新 offer。
+  // 该回调在 WebRTC signaling 线程触发，App 只应置标记，不要在回调里直接 Stop()。
+  std::function<void()> on_ice_failed;
 };
 
 class WebRtcReceiver {

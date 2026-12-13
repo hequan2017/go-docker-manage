@@ -1,0 +1,119 @@
+// Package streamtoken 实现云游戏串流令牌（agent/player）的签发与校验。
+// 线格式见 cloudgame/docs/protocol.md 第 2 节：control 与 signaling 共用本包，避免两份实现漂移。
+package streamtoken
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// 角色常量。
+const (
+	RoleAgent  = "agent"
+	RolePlayer = "player"
+)
+
+// 令牌错误。
+var (
+	ErrMalformed     = errors.New("令牌格式错误")
+	ErrBadSignature  = errors.New("令牌签名无效")
+	ErrExpired       = errors.New("令牌已过期")
+	ErrInvalidClaims = errors.New("令牌内容无效")
+)
+
+// Claims 令牌负载，字段名遵循协议约定的短名。
+type Claims struct {
+	SessionID string `json:"sid"`
+	Role      string `json:"role"`
+	Exp       int64  `json:"exp"`
+}
+
+// Sign 使用 secret 签发令牌；secret 为空或负载不合法时返回错误。
+func Sign(secret string, c Claims) (string, error) {
+	if secret == "" {
+		return "", errors.New("令牌密钥为空")
+	}
+	if err := c.valid(); err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(c)
+	if err != nil {
+		return "", fmt.Errorf("序列化令牌负载失败: %w", err)
+	}
+	seg := base64.RawURLEncoding.EncodeToString(payload)
+	return seg + "." + sign(secret, seg), nil
+}
+
+// SignWithTTL 以 now 为起点签发 ttl 有效期的令牌。
+func SignWithTTL(secret, sessionID, role string, now time.Time, ttl time.Duration) (string, time.Time, error) {
+	exp := now.Add(ttl)
+	tok, err := Sign(secret, Claims{SessionID: sessionID, Role: role, Exp: exp.Unix()})
+	return tok, exp, err
+}
+
+// Verify 校验签名与过期时间；签名比较使用 hmac.Equal，避免时序侧信道。
+func Verify(secret, raw string, now time.Time) (Claims, error) {
+	var claims Claims
+	if secret == "" {
+		return claims, errors.New("令牌密钥为空")
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.Count(raw, ".") != 1 {
+		return claims, ErrMalformed
+	}
+	seg, sigText, _ := strings.Cut(raw, ".")
+	if seg == "" || sigText == "" {
+		return claims, ErrMalformed
+	}
+	got, err := base64.RawURLEncoding.DecodeString(sigText)
+	if err != nil {
+		return claims, ErrMalformed
+	}
+	want, err := base64.RawURLEncoding.DecodeString(sign(secret, seg))
+	if err != nil {
+		return claims, ErrMalformed
+	}
+	if !hmac.Equal(got, want) {
+		return claims, ErrBadSignature
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return claims, ErrMalformed
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return claims, ErrMalformed
+	}
+	if err := claims.valid(); err != nil {
+		return claims, err
+	}
+	if now.Unix() >= claims.Exp {
+		return claims, ErrExpired
+	}
+	return claims, nil
+}
+
+// sign 计算 base64url(HMAC-SHA256(secret, seg))。
+func sign(secret, seg string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(seg))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (c Claims) valid() error {
+	if strings.TrimSpace(c.SessionID) == "" {
+		return fmt.Errorf("%w: sid 不能为空", ErrInvalidClaims)
+	}
+	if c.Role != RoleAgent && c.Role != RolePlayer {
+		return fmt.Errorf("%w: role 必须是 agent 或 player", ErrInvalidClaims)
+	}
+	if c.Exp <= 0 {
+		return fmt.Errorf("%w: exp 必须为正数", ErrInvalidClaims)
+	}
+	return nil
+}

@@ -23,6 +23,14 @@ constexpr size_t kMaxRawQueue = 8;      // 未解码的压缩帧上限
 constexpr size_t kMaxDecodedQueue = 3;  // 待渲染帧上限
 constexpr int64_t kFrameExpireUs = 80000;  // 到达超过 80ms 的帧直接丢弃
 
+// UDP 回退握手：收到 stream-info 后发 client-ready；agent 没起流时每 2s 重试，10s 超时停止。
+constexpr int64_t kClientReadyRetryUs = 2 * 1000 * 1000;
+constexpr int64_t kClientReadyTimeoutUs = 10 * 1000 * 1000;
+#if CG_ENABLE_WEBRTC
+// WebRTC 重建预算：每次 ready 入房算一代，最多重建 3 次 PeerConnection，ICE 连通后恢复。
+constexpr int kWebRtcRebuildBudget = 3;
+#endif
+
 }  // namespace
 
 App::App(HINSTANCE instance, Config config) : instance_(instance), config_(std::move(config)) {
@@ -155,9 +163,18 @@ void App::ConnectSignaling() {
 
 void App::OnWsConnected() {
   ws_connected_.store(true);
+  // 重连成功后恢复周期任务（1s stats / 2s ping）；断线时由 StopPeriodicTimers 停掉。
+  periodic_timers_running_.store(true);
+  last_ping_ms_.store(0);
+  last_stats_send_ms_.store(0);
+  rtt_us_.store(0);
+  webrtc_connected_.store(false);
 #if CG_ENABLE_WEBRTC
   // WebRTC 需要等 ready 里的 iceServers 再建 PeerConnection；UDP 回退连接上即可准备重建媒体。
   session_restart_pending_.store(false);
+  // 新的 WS 代际：允许重新建链，重建预算与“本代已协商”标记复位。
+  webrtc_rebuild_budget_.store(kWebRtcRebuildBudget);
+  webrtc_negotiated_.store(false);
 #else
   session_restart_pending_.store(true);
 #endif
@@ -168,14 +185,13 @@ void App::OnWsConnected() {
            json::Quote(config_.session).c_str());
   ws_.SendText(buffer);
 
-  last_ping_ms_.store(0);
-  last_stats_send_ms_.store(0);
-  rtt_us_.store(0);
   SetStatus("已连接信令，等待 ready");
   CG_LOG_INFO("已发送 hello（session=%s）", config_.session.c_str());
 }
 
 void App::OnWsDisconnected(int code, const std::string& reason) {
+  // 断线后先停掉周期任务，避免在无连接状态下继续排 stats/ping（重连时 OnWsConnected 会重新启动）。
+  StopPeriodicTimers();
   ws_connected_.store(false);
   {
     std::lock_guard<std::mutex> lock(stream_mutex_);
@@ -187,6 +203,11 @@ void App::OnWsDisconnected(int code, const std::string& reason) {
     case 4001:  // 同一会话在别处登录：继续重连会互踢，停止自动重连
       ws_.StopReconnecting();
       snprintf(buffer, sizeof(buffer), "会话已在其他播放端登录（4001），已停止重连");
+      break;
+    case 401:  // 令牌缺失/失效：HTTP 握手阶段就被拒，重连不会恢复
+    case 403:
+      ws_.StopReconnecting();
+      snprintf(buffer, sizeof(buffer), "登录已失效（HTTP %d），请重新获取令牌后再启动", code);
       break;
     case 4003:  // 服务重启：正常退避重连
       snprintf(buffer, sizeof(buffer), "信令服务重启（4003），自动重连中…");
@@ -257,7 +278,17 @@ void App::HandleSignalMessage(const json::Value& message) {
     }
     // ready 已带 iceServers，主线程据此建 PeerConnection（或重建上一次会话的接收端）。
     session_restart_pending_.store(true);
+#if CG_ENABLE_WEBRTC
     SetStatus("已入房，等待 agent 的 offer / stream-info");
+#else
+    // UDP 回退（P0-1）：ready 就入房，先把接收端绑好，端口先固定；
+    // 收到 stream-info 才发 client-ready，避免“agent 先进房导致 stream-info 被 hub 丢弃”时永久挂起。
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      udp_bind_pending_ = true;
+    }
+    SetStatus("已入房，等待 agent 的 stream-info");
+#endif
     CG_LOG_INFO("ready：peerCount=%lld", static_cast<long long>(message.GetInt("peerCount", 0)));
     return;
   }
@@ -273,6 +304,15 @@ void App::HandleSignalMessage(const json::Value& message) {
     const std::string role = message.GetString("role");
     SetStatus(role == kRoleAgent ? "agent 已离开，等待重连" : "对端已离开");
     CG_LOG_INFO("peer-left：role=%s", role.c_str());
+    if (role == kRoleAgent) {
+#if CG_ENABLE_WEBRTC
+      // agent 离开后 PeerConnection 已经没有意义：主线程清理，等 agent 重新入房发新 offer。
+      webrtc_reset_pending_.store(true);
+      webrtc_connected_.store(false);
+#endif
+      // UDP 回退：媒体已中断，新 agent 只认新的 client-ready，必须重新握手。
+      RearmClientReady("agent 已离开");
+    }
     return;
   }
 
@@ -364,16 +404,35 @@ void App::HandleStreamInfo(const json::Value& message) {
     info.audio_channels = static_cast<int>(audio->GetInt("channels", 2));
   }
 
+  bool media_established = false;
+  bool media_flowing = false;
   {
     std::lock_guard<std::mutex> lock(stream_mutex_);
     stream_info_ = info;
-    stream_info_pending_ = true;
+    // 媒体已建立时，重复/延迟到达的 stream-info 只更新叠层信息，绝不重建已建立的连接。
+    media_established = stream_started_ && (udp_media_active_.load()
+#if CG_ENABLE_WEBRTC
+                                            || webrtc_active_.load()
+#endif
+    );
+    media_flowing = client_ready_confirmed_;
+    if (!media_established) stream_info_pending_ = true;
   }
 
   CG_LOG_INFO("收到 stream-info：codec=%s %dx%d@%d %d kbps，transport=%s，udpPort=%u，audio=%s",
               info.codec.c_str(), info.width, info.height, info.fps, info.bitrate_kbps,
               info.transport.empty() ? "未声明" : info.transport.c_str(),
               static_cast<unsigned>(info.udp_port), info.has_audio ? "opus" : "无");
+
+  if (media_established) {
+    if (!media_flowing && udp_media_active_.load()) {
+      // agent 重发 stream-info 通常说明它没收到 client-ready：只重发握手，不重建 UDP 接收端，
+      // 否则本机端口会变，agent 刚拿到的地址立刻失效。
+      RearmClientReady("收到重发的 stream-info 且尚未收到媒体");
+    } else {
+      CG_LOG_INFO("收到重复 stream-info（媒体已建立），仅更新叠层信息，不重建媒体");
+    }
+  }
 }
 
 void App::HandleOfferMessage(const json::Value& message) {
@@ -385,8 +444,23 @@ void App::HandleOfferMessage(const json::Value& message) {
   CG_LOG_INFO("收到 offer（%zu 字节）", sdp.size());
 #if CG_ENABLE_WEBRTC
   std::lock_guard<std::mutex> lock(webrtc_mutex_);
-  if (!webrtc_active_.load()) StartWebRtcLocked();
+  if (webrtc_negotiated_.load()) {
+    // 本代已经协商过一次：再收到 offer 说明 agent 重建了会话（或旧 PC 已 failed/closed），
+    // 旧 PeerConnection 不能复用（否则黑屏），按预算重建后再应用新 offer。
+    if (!ConsumeWebRtcRebuildBudget()) {
+      CG_LOG_ERROR("WebRTC 重建预算已用尽（本代 %d 次），忽略本次 offer；等信令重新入房后再试",
+                   kWebRtcRebuildBudget);
+      SetStatus("WebRTC 重建次数用尽，等待信令重连");
+      return;
+    }
+    CG_LOG_WARN("旧 PeerConnection 不可复用，重建接收端（剩余重建预算 %d）",
+                webrtc_rebuild_budget_.load());
+    StartWebRtcLocked();  // 内部先 Stop 旧实例
+  } else if (!webrtc_active_.load()) {
+    StartWebRtcLocked();
+  }
   if (webrtc_active_.load()) {
+    webrtc_negotiated_.store(true);
     webrtc_.HandleOffer(sdp);
   } else {
     SetStatus("WebRTC 启动失败，无法处理 offer");
@@ -412,6 +486,9 @@ void App::HandleIceMessage(const json::Value& message) {
 void App::StartWebRtcLocked() {
   webrtc_.Stop();
   webrtc_connected_.store(false);
+  // 代际号：旧接收端在 Stop 期间仍可能回调（例如 ICE failed），用代际过滤，
+  // 避免迟到的回调把刚建好的新 PeerConnection 又清掉。
+  const uint64_t generation = webrtc_generation_.fetch_add(1) + 1;
   WebRtcCallbacks callbacks;
   callbacks.send_signal = [this](const std::string& json) { ws_.SendText(json); };
   callbacks.on_frame = [this](DecodedFrame&& frame) {
@@ -421,13 +498,22 @@ void App::StartWebRtcLocked() {
   callbacks.on_keyframe_needed = [this]() { RequestKeyframe("WebRTC 丢包/解码失败"); };
   callbacks.on_state = [this](const std::string& state) { SetStatus(state); };
   callbacks.on_decoder = [this](const std::string& name) { SetDecoderName(name); };
-  callbacks.on_ice_connected = [this](bool connected) {
+  callbacks.on_ice_connected = [this, generation](bool connected) {
+    if (webrtc_generation_.load() != generation) return;  // 旧接收端的迟到回调
     const bool was_connected = webrtc_connected_.exchange(connected);
     if (connected && !was_connected) {
+      // 链路真正连通：重建预算复位（此前失败的次数不再累计）。
+      webrtc_rebuild_budget_.store(kWebRtcRebuildBudget);
       // ICE 真正连通后才允许请求关键帧，避免协商阶段空发 request-keyframe。
       last_keyframe_request_us_.store(0);
       RequestKeyframe("WebRTC 已连接，等待首帧");
     }
+  };
+  callbacks.on_ice_failed = [this, generation]() {
+    // ICE 失败不可恢复：PeerConnection 只清理不重建，等 agent 的新 offer。
+    // 该回调运行在 WebRTC signaling 线程，这里只置原子标记，实际清理交给主线程 Tick（避免自锁）。
+    if (webrtc_generation_.load() != generation) return;  // 旧接收端的迟到回调
+    webrtc_reset_pending_.store(true);
   };
 
   std::vector<IceServerConfig> ice_servers;
@@ -445,7 +531,16 @@ void App::StartWebRtcLocked() {
     return;
   }
   webrtc_active_.store(true);
+  webrtc_negotiated_.store(false);  // 新建的 PeerConnection 还没协商过
   CG_LOG_INFO("WebRTC 接收端已启动（等待 offer）");
+}
+
+bool App::ConsumeWebRtcRebuildBudget() {
+  int remaining = webrtc_rebuild_budget_.load();
+  while (remaining > 0) {
+    if (webrtc_rebuild_budget_.compare_exchange_weak(remaining, remaining - 1)) return true;
+  }
+  return false;
 }
 #endif
 
@@ -455,6 +550,9 @@ void App::Tick() {
   bool reset_media = false;
   bool start_media = false;
   bool restart_session = false;
+#if !CG_ENABLE_WEBRTC
+  bool bind_udp = false;
+#endif
   StreamInfo pending_info;
 
   {
@@ -463,6 +561,12 @@ void App::Tick() {
       media_reset_pending_ = false;
       reset_media = true;
     }
+#if !CG_ENABLE_WEBRTC
+    if (udp_bind_pending_) {
+      udp_bind_pending_ = false;
+      bind_udp = true;
+    }
+#endif
     if (stream_info_pending_) {
       stream_info_pending_ = false;
       start_media = true;
@@ -470,8 +574,32 @@ void App::Tick() {
     }
   }
   restart_session = session_restart_pending_.exchange(false);
+#if CG_ENABLE_WEBRTC
+  const bool reset_webrtc = webrtc_reset_pending_.exchange(false);
+#endif
 
   if (reset_media) StopMedia();
+
+#if CG_ENABLE_WEBRTC
+  if (reset_webrtc) {
+    // peer-left / ICE failed：PeerConnection 已不可用，清理掉等 agent 的新 offer。
+    // 这里不自动重建（对端没发 offer 时重建也没用），重建预算在收到新 offer 时扣减。
+    {
+      std::lock_guard<std::mutex> lock(webrtc_mutex_);
+      webrtc_.Stop();
+      webrtc_active_.store(false);
+    }
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream_started_ = false;  // 等新 offer 再恢复，避免空发 request-keyframe
+    }
+    webrtc_connected_.store(false);
+    SetStatus("WebRTC 连接失效，已清理并等待新的 offer");
+    CG_LOG_WARN(
+        "WebRTC 连接失效（peer-left / ICE 失败）：已清理 PeerConnection，等待新 offer（剩余重建预算 %d）",
+        webrtc_rebuild_budget_.load());
+  }
+#endif
 
   if (restart_session) {
 #if CG_ENABLE_WEBRTC
@@ -486,40 +614,78 @@ void App::Tick() {
 #endif
   }
 
-  if (start_media) {
 #if CG_ENABLE_WEBRTC
-    // stream-info 里 agent 会声明 transport；若 agent 实际在 UDP 模式，WebRTC 构建也要切回 UDP，
-    // 避免“等不到 offer”的黑屏。
-    const bool agent_udp = !pending_info.transport.empty() &&
-                           pending_info.transport != "webrtc";
-    if (webrtc_active_.load() && !agent_udp) {
-      // WebRTC 模式下 stream-info 只用于显示分辨率/码率，媒体由 PeerConnection 负责。
+  // UDP 回退与 WebRTC 互斥：接收端已建立时，停掉此前因 stream-info（未声明 transport）提前启动的
+  // UDP 链路，避免 UDP 线程空转、client-ready 继续重发，以及 10s 超时状态覆盖 WebRTC 状态。
+  if (webrtc_active_.load() && udp_media_active_.load()) {
+    CG_LOG_INFO("WebRTC 接收端已建立，停止先启动的 UDP 回退链路");
+    StopUdpMedia();
+  }
+#endif
+
+#if !CG_ENABLE_WEBRTC
+  if (bind_udp) {
+    // UDP 回退（P0-1）：ready 后先绑定接收端。stream-info 可能因“agent 先进房”被 hub 丢弃，
+    // 先绑好端口，agent 补发 stream-info 时才能立刻回 client-ready。
+    if (!udp_media_active_.load()) {
+      StreamInfo placeholder;
       {
         std::lock_guard<std::mutex> lock(stream_mutex_);
-        stream_info_ = pending_info;
-        stream_started_ = true;
+        placeholder = stream_info_;
       }
-      SetStatus("WebRTC 收流中");
-    } else {
-      if (agent_udp) {
-        CG_LOG_WARN("agent 声明 transport=%s，切换到 UDP 回退链路", pending_info.transport.c_str());
-      }
-      StartUdpMedia(pending_info);
+      StartUdpMedia(placeholder);
     }
-#else
-    if (pending_info.transport == "webrtc") {
-      CG_LOG_ERROR("agent 使用 WebRTC，但本播放器构建未启用 WebRTC（-DCG_TRANSPORT=udp）");
-      SetStatus("agent 使用 WebRTC，本构建不支持（需 WebRTC 版本播放器）");
-    } else {
-      StartUdpMedia(pending_info);
-    }
+  }
 #endif
+
+  if (start_media) ApplyStreamInfoMedia(pending_info);
+
+  // UDP 回退握手：收到 stream-info 后发 client-ready；每 2s 重试，直到收到媒体或 10s 超时。
+  bool send_client_ready = false;
+  int client_ready_attempt = 0;
+  bool client_ready_timeout = false;
+  int client_ready_timeout_attempts = 0;
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    if (client_ready_pending_) {
+      const int64_t now_us = NowUs();
+      if (client_ready_deadline_us_ == 0) {
+        client_ready_deadline_us_ = now_us + kClientReadyTimeoutUs;
+      }
+      if (last_client_ready_us_ == 0 || now_us - last_client_ready_us_ >= kClientReadyRetryUs) {
+        last_client_ready_us_ = now_us;
+        ++client_ready_attempts_;
+        client_ready_attempt = client_ready_attempts_;
+        send_client_ready = true;
+      }
+      if (now_us >= client_ready_deadline_us_) {
+        client_ready_pending_ = false;
+        client_ready_timeout = true;
+        client_ready_timeout_attempts = client_ready_attempts_;
+      }
+    }
+  }
+  if (send_client_ready) SendClientReady(client_ready_attempt);
+  if (client_ready_timeout) {
+    SetStatus("UDP 未收到媒体，client-ready 握手超时");
+    CG_LOG_WARN(
+        "UDP 回退：client-ready 已重试 %d 次仍无媒体，停止重试"
+        "（agent 重发 stream-info 或信令重连后可再次触发）",
+        client_ready_timeout_attempts);
   }
 
   ApplyPendingResize();
   raw_input_.FlushPendingMove();
 
-  if (ws_connected_.load() &&
+  if (!periodic_timers_running_.load() && stats_window_us_ != 0) {
+    // WS 已断开：清零统计窗口，避免重连后第一条 stats 用跨断线的时间窗口算出异常码率。
+    stats_window_us_ = 0;
+    stats_last_rendered_ = frames_rendered_.load();
+    stats_last_received_ = frames_received_.load();
+    stats_last_bytes_ = 0;
+    stats_last_lost_ = 0;
+  }
+  if (periodic_timers_running_.load() &&
       (last_stats_send_ms_.load() == 0 || now_ms - last_stats_send_ms_.load() >= 1000)) {
 #if CG_ENABLE_WEBRTC
     if (webrtc_active_.load()) {
@@ -529,7 +695,8 @@ void App::Tick() {
 #endif
     SendStats(now_ms);
   }
-  if (ws_connected_.load() && (last_ping_ms_.load() == 0 || now_ms - last_ping_ms_.load() >= 2000)) {
+  if (periodic_timers_running_.load() &&
+      (last_ping_ms_.load() == 0 || now_ms - last_ping_ms_.load() >= 2000)) {
     SendPing(now_ms);
   }
 
@@ -559,9 +726,13 @@ bool App::StartUdpMedia(const StreamInfo& info) {
 
   {
     std::lock_guard<std::mutex> lock(stream_mutex_);
-    stream_info_ = info;
-    stream_started_ = true;
-    decoder_reinit_ = true;
+    // info.valid=false 表示“ready 后预绑定”，真正的 stream-info 还没到：
+    // 此时不能置 stream_started_，否则重复 stream-info 会被误判成“媒体已建立”而不再回 client-ready。
+    if (info.valid) {
+      stream_info_ = info;
+      stream_started_ = true;
+    }
+    decoder_reinit_ = info.valid;
   }
 
   udp_.reset(new UdpReceiver());
@@ -582,7 +753,7 @@ bool App::StartUdpMedia(const StreamInfo& info) {
   }
   local_udp_port_ = udp_->local_port();
 
-  if (info.has_audio && !config_.no_audio) {
+  if (info.valid && info.has_audio && !config_.no_audio) {
     std::string audio_error;
     if (!audio_.Start(&audio_error)) {
       CG_LOG_WARN("音频启动失败，改为纯视频：%s", audio_error.c_str());
@@ -590,6 +761,7 @@ bool App::StartUdpMedia(const StreamInfo& info) {
   }
 
   // 以 agent 地址（stream-info 带 host 时）或信令地址为探路目标，得到本机出口 IP。
+  // 预绑定时也先探一次，stream-info 到达后即可立刻发 client-ready。
   WsEndpoint endpoint;
   std::string parse_error;
   std::string probe_host;
@@ -608,20 +780,148 @@ bool App::StartUdpMedia(const StreamInfo& info) {
     CG_LOG_WARN("本机出口 IP 探测失败（%s），client-ready 使用 127.0.0.1", parse_error.c_str());
   }
 
-  char buffer[192] = {};
-  snprintf(buffer, sizeof(buffer), "{\"type\":\"client-ready\",\"host\":%s,\"port\":%u}",
-           json::Quote(local_ip_).c_str(), local_udp_port_);
-  ws_.SendText(buffer);
-  CG_LOG_INFO("已发送 client-ready：%s:%u", local_ip_.c_str(), local_udp_port_);
-
-  last_keyframe_request_us_.store(0);
-  RequestKeyframe("开始收流");
-  SetStatus("串流中（UDP 回退）");
+  if (info.valid) {
+    CG_LOG_INFO("UDP 接收端已就绪：本机端口 %u，出口 IP %s，开始 client-ready 握手",
+                static_cast<unsigned>(local_udp_port_), local_ip_.c_str());
+    BeginClientReadyHandshake();
+    SetStatus("串流中（UDP 回退）");
+  } else {
+    CG_LOG_INFO("UDP 接收端已预绑定：本机端口 %u，出口 IP %s，等 stream-info 后再发 client-ready",
+                static_cast<unsigned>(local_udp_port_), local_ip_.c_str());
+    SetStatus("UDP 接收端已就绪，等待 stream-info");
+  }
   return true;
 }
 
-void App::StopMedia() {
-  udp_media_active_.store(false);
+void App::ApplyStreamInfoMedia(const StreamInfo& info) {
+#if CG_ENABLE_WEBRTC
+  // stream-info 里 agent 会声明 transport；WebRTC 构建要据此判断该走哪个通道。
+  const bool agent_udp = !info.transport.empty() && info.transport != "webrtc";
+  if (info.transport == "webrtc" && !webrtc_active_.load()) {
+    // agent 明确声明用 WebRTC：绝不能启动 UDP 回退（agent 不会推 UDP），只记录信息等 offer。
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream_info_ = info;
+    }
+    SetStatus("等待 agent 的 WebRTC offer");
+    CG_LOG_INFO("stream-info 声明 transport=webrtc，等待 offer（不启动 UDP 回退）");
+    return;
+  }
+  if (webrtc_active_.load() && !agent_udp) {
+    // WebRTC 模式下 stream-info 只用于显示分辨率/码率，媒体由 PeerConnection 负责。
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream_info_ = info;
+      stream_started_ = true;
+    }
+    SetStatus("WebRTC 收流中");
+    return;
+  }
+  if (agent_udp) {
+    CG_LOG_WARN("agent 声明 transport=%s，切换到 UDP 回退链路", info.transport.c_str());
+  }
+#else
+  if (info.transport == "webrtc") {
+    CG_LOG_ERROR("agent 使用 WebRTC，但本播放器构建未启用 WebRTC（-DCG_TRANSPORT=udp）");
+    SetStatus("agent 使用 WebRTC，本构建不支持（需 WebRTC 版本播放器）");
+    return;
+  }
+#endif
+
+  // 已经预绑定 UDP 端口（ready 后）：只更新参数并发 client-ready，不重建接收端，
+  // 否则本机端口变化，agent 刚拿到的 client-ready 就失效了。
+  if (udp_media_active_.load()) {
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream_info_ = info;
+      stream_started_ = true;
+      decoder_reinit_ = true;  // 还没有帧，按 stream-info 提示重建解码器
+    }
+    CG_LOG_INFO("复用已绑定的 UDP 接收端（本机端口 %u），开始 client-ready 握手",
+                static_cast<unsigned>(local_udp_port_));
+    // 预绑定时还没有 stream-info，音频要等这里拿到“是否带音频”再启动。
+    if (info.has_audio && !config_.no_audio) {
+      std::string audio_error;
+      if (!audio_.Start(&audio_error)) {
+        CG_LOG_WARN("音频启动失败，改为纯视频：%s", audio_error.c_str());
+      }
+    }
+    BeginClientReadyHandshake();
+    SetStatus("串流中（UDP 回退）");
+    return;
+  }
+  StartUdpMedia(info);
+}
+
+void App::BeginClientReadyHandshake() {
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    if (local_udp_port_ == 0) return;
+    client_ready_pending_ = true;
+    client_ready_confirmed_ = false;
+    client_ready_attempts_ = 0;
+    last_client_ready_us_ = 0;  // 下一轮 Tick 立刻发第一条
+    client_ready_deadline_us_ = 0;
+  }
+  last_keyframe_request_us_.store(0);
+  RequestKeyframe("开始收流");
+  CG_LOG_INFO("UDP 回退：开始 client-ready 握手（每 2s 重试，直到收到媒体或 %d 秒超时）",
+              static_cast<int>(kClientReadyTimeoutUs / 1000000));
+}
+
+void App::SendClientReady(int attempt) {
+  if (local_udp_port_ == 0) return;
+  if (!ws_connected_.load()) return;
+  const std::string host = local_ip_.empty() ? std::string("127.0.0.1") : local_ip_;
+  char buffer[192] = {};
+  snprintf(buffer, sizeof(buffer), "{\"type\":\"client-ready\",\"host\":%s,\"port\":%u}",
+           json::Quote(host).c_str(), local_udp_port_);
+  if (ws_.SendText(buffer)) {
+    CG_LOG_INFO("已发送 client-ready（第 %d 次）：%s:%u", attempt, host.c_str(),
+                static_cast<unsigned>(local_udp_port_));
+  }
+}
+
+void App::MarkClientReadySatisfied(const char* source) {
+  bool was_pending = false;
+  int attempts = 0;
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    if (client_ready_confirmed_ && !client_ready_pending_) return;
+    was_pending = client_ready_pending_;
+    attempts = client_ready_attempts_;
+    client_ready_pending_ = false;
+    client_ready_confirmed_ = true;
+  }
+  if (was_pending) {
+    CG_LOG_INFO("UDP 已收到%s，client-ready 握手完成（共发送 %d 次）", source, attempts);
+  }
+}
+
+void App::RearmClientReady(const char* reason) {
+  bool armed = false;
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    if (!udp_media_active_.load() || !stream_started_) return;
+    client_ready_pending_ = true;
+    client_ready_confirmed_ = false;
+    client_ready_attempts_ = 0;
+    last_client_ready_us_ = 0;
+    client_ready_deadline_us_ = 0;
+    armed = true;
+  }
+  if (armed) CG_LOG_INFO("UDP 回退：%s，重新开始 client-ready 握手", reason);
+}
+
+void App::StopPeriodicTimers() {
+  // WS 断开后停掉 1s stats / 2s ping：避免无连接时继续排队发送；重连时 OnWsConnected 重新启动。
+  periodic_timers_running_.store(false);
+  last_stats_send_ms_.store(0);
+  last_ping_ms_.store(0);
+}
+
+void App::StopUdpMedia() {
+  const bool was_active = udp_media_active_.exchange(false);
   if (udp_) {
     udp_->Stop();
     udp_.reset();
@@ -638,6 +938,20 @@ void App::StopMedia() {
     std::lock_guard<std::mutex> lock(decoded_mutex_);
     decoded_queue_.clear();
   }
+  // client-ready 握手状态跟着 UDP 链路一起复位，下次 stream-info 重新开始。
+  {
+    std::lock_guard<std::mutex> lock(stream_mutex_);
+    client_ready_pending_ = false;
+    client_ready_confirmed_ = false;
+    client_ready_attempts_ = 0;
+    last_client_ready_us_ = 0;
+    client_ready_deadline_us_ = 0;
+  }
+  if (was_active) CG_LOG_INFO("UDP 回退链路已停止");
+}
+
+void App::StopMedia() {
+  StopUdpMedia();
 
 #if CG_ENABLE_WEBRTC
   {
@@ -682,6 +996,8 @@ void App::PublishDecodedFrame(DecodedFrame&& frame) {
 
 void App::OnVideoFrame(UdpReceiver::VideoFrame&& frame) {
   last_frame_us_.store(frame.recv_us);
+  // 收到真实媒体：client-ready 握手成功，停掉 2s 重试。
+  MarkClientReadySatisfied("视频帧");
 
   RawFrame raw;
   raw.data = std::move(frame.data);
@@ -705,6 +1021,7 @@ void App::OnVideoFrame(UdpReceiver::VideoFrame&& frame) {
 
 void App::OnAudioPacket(const uint8_t* data, size_t length, int64_t recv_us) {
   (void)recv_us;
+  MarkClientReadySatisfied("音频包");
   audio_.PushOpus(data, length);
 }
 

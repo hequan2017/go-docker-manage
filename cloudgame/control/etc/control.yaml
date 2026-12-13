@@ -8,7 +8,7 @@ DB:
   Path: data/control.db
 
 Auth:
-  # 管理端/客户端 JWT 的 HS256 密钥，生产环境必须替换
+  # 管理端/客户端 JWT 的 HS256 密钥，生产环境必须替换；可用环境变量 CG_JWT_SECRET 覆盖
   Secret: "dev-control-jwt-secret"
   # 7 天
   ExpireSeconds: 604800
@@ -18,20 +18,30 @@ Signaling:
   BaseURL: "ws://127.0.0.1:8443/ws"
 
 Stream:
-  # 与 app/signaling/etc/signaling.yaml 的 Auth.Secret 保持一致
+  # 与 app/signaling/etc/signaling.yaml 的 Auth.Secret 保持一致；可用 CG_STREAM_SECRET 覆盖
   Secret: "dev-stream-secret"
   # 预授权窗口（分钟）：创建会话时校验余额 ≥ 该时长的费用
   PreAuthorizeMinutes: 30
   # agent/player 令牌有效期（秒）
   TokenTTLSeconds: 7200
 
+Wallet:
+  # 演示充值接口 POST /api/wallet/recharge 开关，默认关闭；生产必须保持 false
+  DemoRecharge: true
+
+# 单个用户同时可存在的未结算会话上限（creating/running/arrears），默认 2
+MaxSessionsPerUser: 2
+
 NodeAgent:
   # 节点代理（Windows 服务）轮询任务 / 回报结果的共享令牌，请求头 X-Node-Token
-  # 默认值 dev-node-token，生产环境必须替换
+  # 默认值 dev-node-token，生产环境必须替换；可用 CG_NODE_TOKEN 覆盖
   Token: "dev-node-token"
   # 是否在创建会话时向节点的 node-agent 申请预热虚拟机。
   # 默认 false：保持“创建即 running”的旧行为，便于无节点环境跑 e2e。
   Enabled: false
+  # 分配虚拟机成功后是否自动调用 node-agent 在 guest 内启动 cg-agent。
+  # 默认 true，仅在 Enabled=true 时生效；关闭后仍由管理端手动下发 agent 命令。
+  LaunchAgent: true
   # 申请虚拟机使用的系统镜像标识（对应 C:\cg\images\<imageId>）
   ImageID: win11-base
   # 调用 node-agent 分配/释放/查询接口的超时（毫秒）

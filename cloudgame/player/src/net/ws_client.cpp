@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -18,7 +19,11 @@
 namespace cg {
 namespace {
 
-constexpr uint64_t kMaxMessageSize = 1ull << 20;  // 1 MiB
+// 单条消息上限 1 MiB：与 signaling（handler/ws.go 的 1 << 20）保持一致。
+// agent 侧也应统一到 1 MiB，避免一端接受、另一端拒绝的契约漂移。
+constexpr uint64_t kMaxMessageSize = 1ull << 20;
+constexpr size_t kReadChunkSize = 8192;     // 单次 recv 的读取块
+constexpr size_t kMaxFrameHeaderSize = 14;  // WS 帧头上限：2 字节 + 8 字节长度 + 4 字节 mask
 constexpr size_t kMaxHandshakeResponse = 16 * 1024;
 constexpr const char* kWebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -228,8 +233,21 @@ void WsClient::ThreadMain() {
       backoff_ms = std::min(backoff_ms * 2, 5000);
       continue;
     }
-    if (!Handshake(&error)) {
+    int handshake_status = 0;
+    if (!Handshake(&error, &handshake_status)) {
       if (stop_.load()) break;
+      if (handshake_status == 401 || handshake_status == 403) {
+        // 令牌缺失/失效或权限不足：重连不会恢复，停止自动重连并走 4004 同一条“不可恢复”路径，
+        // 由上层提示重新获取令牌（否则运维看到的是“一直在重连”）。
+        CG_LOG_ERROR("WS 鉴权失败（HTTP %d）：%s", handshake_status, error.c_str());
+        CloseSocketInternal();
+        connected_.store(false);
+        reconnect_allowed_.store(false);
+        if (callbacks_.on_disconnected) {
+          callbacks_.on_disconnected(handshake_status, "鉴权失败（令牌缺失或已失效）");
+        }
+        break;
+      }
       CG_LOG_WARN("WS 握手失败：%s，%d ms 后重试", error.c_str(), backoff_ms);
       CloseSocketInternal();
       WaitBackoff(backoff_ms);
@@ -324,12 +342,13 @@ bool WsClient::ConnectSocket(std::string* error) {
   return true;
 }
 
-bool WsClient::Handshake(std::string* error) {
+bool WsClient::Handshake(std::string* error, int* http_status) {
   const SOCKET handle = static_cast<SOCKET>(socket_.load());
   if (handle == INVALID_SOCKET) {
     if (error) *error = "socket 未连接";
     return false;
   }
+  if (http_status != nullptr) *http_status = 0;
 
   uint8_t key_bytes[16] = {};
   FillRandom(key_bytes, sizeof(key_bytes));
@@ -372,7 +391,14 @@ bool WsClient::Handshake(std::string* error) {
   }
 
   const std::string status_line = response.substr(0, response.find("\r\n"));
-  if (status_line.find(" 101") == std::string::npos) {
+  // 解析 HTTP 状态码（"HTTP/1.1 401 Unauthorized"）：401/403 由上层按不可恢复处理。
+  int status_code = 0;
+  const size_t status_space = status_line.find(' ');
+  if (status_space != std::string::npos) {
+    status_code = std::atoi(status_line.c_str() + status_space + 1);
+  }
+  if (http_status != nullptr) *http_status = status_code;
+  if (status_code != 101) {
     if (error) *error = "握手被拒绝：" + status_line;
     return false;
   }
@@ -403,7 +429,7 @@ void WsClient::ReadLoop(int* code, std::string* reason) {
   const SOCKET handle = static_cast<SOCKET>(socket_.load());
   if (handle == INVALID_SOCKET) return;
 
-  std::vector<uint8_t> chunk(8192);
+  std::vector<uint8_t> chunk(kReadChunkSize);
   std::vector<uint8_t> message;
   uint8_t message_opcode = 0;
 
@@ -436,7 +462,9 @@ void WsClient::ReadLoop(int* code, std::string* reason) {
     }
 
     read_buffer_.insert(read_buffer_.end(), chunk.begin(), chunk.begin() + received);
-    if (read_buffer_.size() > kMaxMessageSize + 64) {
+    // 缓冲上限 = 一条未完成的 1 MiB 消息（含 ≤14 字节帧头）+ 本次 recv 的块；
+    // 不能用 1 MiB + 64 判定，否则恰好 1 MiB 的合法消息会因帧头/后续块被误判超限。
+    if (read_buffer_.size() > kMaxMessageSize + kMaxFrameHeaderSize + kReadChunkSize) {
       *code = 1009;
       *reason = "读缓冲超过上限";
       return;

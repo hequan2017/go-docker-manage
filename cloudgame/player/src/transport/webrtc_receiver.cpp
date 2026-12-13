@@ -52,6 +52,9 @@
 namespace cg {
 namespace {
 
+// offer 之前到达的远端 ICE 候选先入队，setRemoteDescription 后统一补交；上限防止异常对端刷爆内存。
+constexpr size_t kMaxPendingIceCandidates = 256;
+
 // ---------------------------------------------------------------------------
 // 信令回调小工具：把 WebRTC 的 C++ 观察者适配成 lambda。
 // ---------------------------------------------------------------------------
@@ -419,6 +422,8 @@ class WebRtcReceiver::Impl : public webrtc::PeerConnectionObserver,
   void CreateAnswer();
   void ApplyRemoteDescription(std::unique_ptr<webrtc::SessionDescriptionInterface> description,
                               std::function<void()> on_success);
+  void AddRemoteIceNow(const std::string& candidate, const std::string& mid, int mline_index);
+  void FlushPendingIce();
   void AttachRemoteTrack(rtc::scoped_refptr<webrtc::MediaStreamTrackInterface> track);
   void SendSignal(const std::string& json);
   void OnStats(const webrtc::RTCStatsReport& report);
@@ -462,6 +467,16 @@ class WebRtcReceiver::Impl : public webrtc::PeerConnectionObserver,
   std::atomic<int> last_video_height_{0};
   std::shared_ptr<std::atomic<double>> decode_ms_source_ =
       std::make_shared<std::atomic<double>>(0.0);
+
+  // offer 之前到达的 ICE 候选（pending_ice_mutex_ 保护）。
+  struct PendingIceCandidate {
+    std::string candidate;
+    std::string mid;
+    int mline_index = 0;
+  };
+  std::mutex pending_ice_mutex_;
+  std::vector<PendingIceCandidate> pending_ice_;
+  std::atomic<bool> remote_description_ready_{false};
 };
 
 bool WebRtcReceiver::Impl::Start(const std::vector<IceServerConfig>& ice_servers, bool enable_audio,
@@ -564,6 +579,11 @@ bool WebRtcReceiver::Impl::Start(const std::vector<IceServerConfig>& ice_servers
 }
 
 void WebRtcReceiver::Impl::Stop() {
+  {
+    std::lock_guard<std::mutex> lock(pending_ice_mutex_);
+    pending_ice_.clear();
+    remote_description_ready_.store(false);
+  }
   {
     std::lock_guard<std::mutex> lock(channel_mutex_);
     if (reliable_channel_) {
@@ -690,6 +710,9 @@ void WebRtcReceiver::Impl::OnIceConnectionChange(
   const bool connected = state == 2 || state == 3;  // connected / completed
   if (callbacks_.on_ice_connected) callbacks_.on_ice_connected(connected);
   if (callbacks_.on_state) callbacks_.on_state(text);
+  // failed（4）表示 ICE 已不可能自行恢复：通知 App 清理 PeerConnection、等 agent 的新 offer。
+  // disconnected（5）常是短暂抖动，libwebrtc 会自行恢复，不当作致命错误。
+  if (state == 4 && callbacks_.on_ice_failed) callbacks_.on_ice_failed();
 }
 
 void WebRtcReceiver::Impl::OnIceCandidate(const webrtc::IceCandidateInterface* candidate) {
@@ -747,7 +770,10 @@ void WebRtcReceiver::Impl::ApplyRemoteDescription(
     std::function<void()> on_success) {
   if (!peer_connection_) return;
   auto observer = rtc::make_ref_counted<SetSdpObserver>(
-      [on_success]() {
+      [this, on_success]() {
+        // 远端描述已生效：offer 之前到达的 ICE 候选现在可以 AddIceCandidate 了，统一补交。
+        remote_description_ready_.store(true);
+        FlushPendingIce();
         if (on_success) on_success();
       },
       [](const std::string& message) {
@@ -773,6 +799,8 @@ void WebRtcReceiver::Impl::HandleOffer(const std::string& sdp) {
       return;
     }
     parsed = true;
+    // 新 offer 落地前，后续 trickle 的候选要重新入队，等 SetRemoteDescription 成功后再补交。
+    remote_description_ready_.store(false);
     CG_LOG_INFO("收到 agent offer，创建 answer");
     ApplyRemoteDescription(std::move(description), [this]() { CreateAnswer(); });
   });
@@ -792,6 +820,7 @@ void WebRtcReceiver::Impl::HandleAnswer(const std::string& sdp) {
       return;
     }
     parsed = true;
+    remote_description_ready_.store(false);
     ApplyRemoteDescription(std::move(description), []() {
       CG_LOG_INFO("已应用远端 answer");
     });
@@ -827,9 +856,29 @@ void WebRtcReceiver::Impl::CreateAnswer() {
 void WebRtcReceiver::Impl::HandleRemoteIce(const std::string& candidate,
                                            const std::string& mid, int mline_index) {
   if (!signaling_thread_ || !peer_connection_ || candidate.empty()) return;
+  {
+    std::lock_guard<std::mutex> lock(pending_ice_mutex_);
+    if (!remote_description_ready_.load()) {
+      // P1：agent 的 trickle ICE 可能早于 offer 到达，此时 AddIceCandidate 必然失败。
+      // 先入队，等 SetRemoteDescription 成功后由 FlushPendingIce 统一补交。
+      if (pending_ice_.size() >= kMaxPendingIceCandidates) {
+        pending_ice_.erase(pending_ice_.begin());
+        CG_LOG_WARN("待补交的 ICE 候选超过 %zu 条，丢弃最早的一条", kMaxPendingIceCandidates);
+      }
+      pending_ice_.push_back(PendingIceCandidate{candidate, mid, mline_index});
+      CG_LOG_INFO("远端 ICE 早于 offer 到达，先入队（当前 %zu 条）", pending_ice_.size());
+      return;
+    }
+  }
+  AddRemoteIceNow(candidate, mid, mline_index);
+}
+
+void WebRtcReceiver::Impl::AddRemoteIceNow(const std::string& candidate, const std::string& mid,
+                                           int mline_index) {
   std::string parse_error_text;
   bool added = false;
   signaling_thread_->Invoke<void>(RTC_FROM_HERE, [&]() {
+    if (!peer_connection_) return;
     webrtc::SdpParseError parse_error;
     std::unique_ptr<webrtc::IceCandidateInterface> ice(
         webrtc::CreateIceCandidate(mid, mline_index, candidate, &parse_error));
@@ -843,6 +892,20 @@ void WebRtcReceiver::Impl::HandleRemoteIce(const std::string& candidate,
     CG_LOG_WARN("解析远端 ICE 失败：%s", parse_error_text.c_str());
   } else if (!added) {
     CG_LOG_WARN("AddIceCandidate 失败（候选：%s）", candidate.c_str());
+  }
+}
+
+void WebRtcReceiver::Impl::FlushPendingIce() {
+  std::vector<PendingIceCandidate> pending;
+  {
+    std::lock_guard<std::mutex> lock(pending_ice_mutex_);
+    remote_description_ready_.store(true);
+    pending.swap(pending_ice_);
+  }
+  if (pending.empty()) return;
+  CG_LOG_INFO("远端描述已就绪，补交 %zu 条早到的 ICE 候选", pending.size());
+  for (const PendingIceCandidate& item : pending) {
+    AddRemoteIceNow(item.candidate, item.mid, item.mline_index);
   }
 }
 

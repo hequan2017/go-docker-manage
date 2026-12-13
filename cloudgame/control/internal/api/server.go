@@ -82,6 +82,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/admin/nodes/{id}", s.admin(s.handleAdminDeleteNode))
 	mux.HandleFunc("POST /api/admin/nodes/{id}/health", s.admin(s.handleAdminProbeNode))
 	mux.HandleFunc("GET /api/admin/nodes/{id}/pool", s.admin(s.handleAdminNodePool))
+	// 节点心跳由 node-agent 调用，鉴权用 NodeAgent.Token（Bearer），不走管理端 JWT。
+	mux.HandleFunc("POST /api/admin/nodes/{nodeKey}/heartbeat", s.handleNodeHeartbeat)
 	mux.HandleFunc("GET /api/admin/sessions", s.admin(s.handleAdminListSessions))
 	mux.HandleFunc("POST /api/admin/sessions/{id}/kill", s.admin(s.handleAdminKillSession))
 	mux.HandleFunc("GET /api/admin/sessions/{id}/agent-command", s.admin(s.handleAdminAgentCommand))

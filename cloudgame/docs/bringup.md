@@ -1,81 +1,93 @@
-# 单实例联调手册（第 2 步验收）
+# 联调手册（控制面 → 信令 → agent/player）
 
-目标：一台 Windows 机器上，agent 采集当前桌面 → NVENC 编码 → UDP 发出；
-另一台 Windows 机器（或同机）player 收流解码渲染；signaling 只做房间与信令。
+本文按“控制面建会话 + 管理端取 agent 命令”的真实链路走，不依赖手工造 token。
 
-## 0. 拓扑与端口
+## 0. 端口
 
 | 组件 | 端口 | 说明 |
 |---|---|---|
-| signaling | TCP 8443 | WS `/ws`、HTTP `/api/token`、`/healthz` |
-| agent | UDP 随机端口 | 通过 `stream-info.udpPort` 告知 player |
-| player | UDP 随机端口 | 通过 `client-ready` 告知 agent |
+| control | TCP 8090 | REST、管理 API、/player/ 静态页 |
+| signaling | TCP 8443 | WS /ws、/api/token、/healthz |
+| node-agent | TCP 8091 | VM 池（Windows 节点） |
+| agent/player | UDP | WebRTC 媒体（局域网 host candidate） |
 
-同一台机器联调也可以，但建议两台：采集端接显示器/假负载，播放端另接键鼠。
+## 1. 启动控制面
 
-## 1. 启动 signaling
+~~~bash
+go run ./cloudgame/control -f cloudgame/control/etc/control.yaml
+curl http://127.0.0.1:8090/api/health
+~~~
 
-```bash
-cd app/signaling
-go run . -f etc/signaling.yaml
+首次启动自动建库并写入种子：admin/admin123、demo/demo123（¥200）、3 节点、8 游戏、2 镜像。
+
+## 2. 启动信令
+
+~~~bash
+go run ./app/signaling -f app/signaling/etc/signaling.yaml
 curl http://127.0.0.1:8443/healthz
-```
+~~~
 
-## 2. 签发两个令牌
+两边 `Auth.Secret` 必须一致（默认 `dev-stream-secret`），控制面用同一密钥本地签发令牌。
 
-```bash
-curl -s -X POST http://127.0.0.1:8443/api/token \
-  -H 'X-Control-Key: dev-control-key' -H 'Content-Type: application/json' \
-  -d '{"sessionId":"s1","role":"agent","ttlSeconds":1800}'
-curl -s -X POST http://127.0.0.1:8443/api/token \
-  -H 'X-Control-Key: dev-control-key' -H 'Content-Type: application/json' \
-  -d '{"sessionId":"s1","role":"player","ttlSeconds":1800}'
-```
+## 3. 建会话（demo 用户）
 
-## 3. 启动 agent（游戏用户会话内）
+~~~bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"demo","password":"demo123"}' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 
-```powershell
-.\cg-agent.exe --signaling ws://<signaling-ip>:8443/ws --session s1 --token <agent-token> `
-  --width 1920 --height 1080 --fps 60 --bitrate 15000
-```
+curl -s -X POST http://127.0.0.1:8090/api/sessions \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"gameId":1,"quality":"1080p60"}'
+~~~
 
-agent 会打印：WS 已连接 → 等待 player → 采集/编码启动。
+返回 `session.sessionNo` 与 `stream.token`（播放令牌）、`stream.wsUrl`。
 
-## 4. 启动 player
+## 4. 启动 agent（Windows 游戏会话内）
 
-```powershell
-.\cg-player.exe --signaling ws://<signaling-ip>:8443/ws --session s1 --token <player-token> --fullscreen
-```
+管理员登录后取启动命令：
 
-player 绑定 UDP 后发 `client-ready`，agent 开始发流，窗口出现画面。
+~~~bash
+ATOKEN=$(curl -s -X POST http://127.0.0.1:8090/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}' | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 
-## 5. 验收清单
+curl -s http://127.0.0.1:8090/api/admin/sessions/<id>/agent-command \
+  -H "Authorization: Bearer $ATOKEN"
+~~~
 
-- [ ] 画面 1080p60，窗口标题显示 FPS 与码率
-- [ ] F1 叠层：RTT < 20ms（局域网）、解码 < 8ms、丢包 0
-- [ ] 键鼠/滚轮操作延迟主观可接受，无粘键
-- [ ] F11 全屏、F9 鼠标捕获切换正常
-- [ ] 连续 30 分钟不崩、不花屏
-- [ ] 关闭 agent，player 显示断线并重连；重启 agent 后恢复
+复制返回的 `command`，在 Windows 上执行（需 NVENC、无边框窗口）。
 
-## 6. 黑屏/花屏排查
+## 5. 播放
+
+- 原生播放端：`cg-player.exe --signaling <wsUrl> --session <sessionNo> --token <playerToken>`
+- 浏览器/Mac：打开 `http://<control>:8090/player/?ws=<wsUrl>&token=<playerToken>&session=<sessionNo>`
+- 控制面启用 NodeAgent 后，建会话会自动向 node-agent 申请预热 VM（默认关闭）。
+
+## 6. 验收
+
+- [ ] 建会话后 status=running（或 creating 后转 running）
+- [ ] agent 日志出现“已设置远端 answer”、ICE connected
+- [ ] 画面 1080p60，F1 叠层 RTT/解码耗时正常
+- [ ] 键鼠/滚轮有效，F9 释放鼠标、F11 全屏
+- [ ] 停止会话后 status=closed，计费按分钟结算
+- [ ] 关闭 agent 后 player 提示断线并可重连
+
+## 7. 黑屏/花屏排查
 
 | 现象 | 排查 |
 |---|---|
-| player 一直“等待流” | agent 是否收到 client-ready；防火墙是否放行 UDP |
-| 有连接无画面 | agent 日志 nvenc 打开失败？DXGI 采集 ACCESS_LOST？ |
-| 花屏后恢复 | 丢包导致，检查 request-keyframe 是否触发 |
-| 画面卡住但 FPS 正常 | 解码输出格式不匹配（NV12/YUV420P） |
-| 键鼠无效 | 游戏以管理员运行而 agent 不是；反作弊拦截 SendInput |
-| 独占全屏黑屏 | 改为无边框窗口（Desktop Duplication 限制） |
+| 一直等待云端实例 | agent 是否启动、是否连上同一 sessionId |
+| offer 后无画面 | agent 是否收到 answer/ice；ICE 是否 connected |
+| 花屏后恢复 | 丢包触发 request-keyframe，检查 1s 节流 |
+| 键鼠无效 | agent 与游戏权限不一致；反作弊拦截 SendInput |
+| 独占全屏黑屏 | 改无边框窗口（Desktop Duplication 限制） |
 
-## 7. 时延粗测（第 3 步前）
+## 8. UDP 回退（调试）
 
-拍摄法：agent 侧运行一个按键闪屏的小程序；player 侧用 240fps 手机慢动作拍“按键→画面变化”，
-数帧数 ÷ 240 得端到端时延。先在 1080p60/15Mbps 下记录基线。
+`--transport udp` 时不走 WebRTC：agent 用 `/api/token` 取令牌、player 发 `client-ready`，
+媒体按 16 字节包头分片。仅用于对比测试，正式链路是 WebRTC。
 
-## 8. 下一步
+## 9. 时延粗测
 
-- 把 UDP 段替换为 libwebrtc（拥塞控制、NACK/FEC、抖动缓冲）。
-- 接会话服务：令牌由 session-rpc 签发，agent 由会话管理器拉起。
-- 多开：GPU-P 两台 VM + 两个 agent，验证 GPU 编码并发与隔离。
+`cloudgame/tools/latency-flash` 全屏按 F 闪白，240fps 手机拍屏数帧；每档 20 次取 P50/P95。

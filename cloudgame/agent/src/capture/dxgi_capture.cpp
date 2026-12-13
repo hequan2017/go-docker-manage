@@ -16,13 +16,17 @@ extern "C" {
 #include <cstring>
 
 #include "util/com_ptr.h"
+#include "util/d3d11_context_lock.h"
 #include "util/log.h"
 #include "util/win_util.h"
 
 namespace cg {
 namespace {
 
-constexpr size_t kNv12RingSize = 4;  // NV12 纹理环形缓冲，避免每帧新建纹理
+// NV12 纹理环形缓冲：4 张时，帧队列(3) + WebRTC 编码排队很容易在回读前被下一轮
+// VideoProcessorBlt 覆盖（P0-3）。扩到 8 张只能降低概率、不能根除，零拷贝路径
+// 仍建议联调时用 --no-zero-copy（见 App::CaptureLoop 的运行时告警）。
+constexpr size_t kNv12RingSize = 8;
 
 bool IsBgraFormat(DXGI_FORMAT format) {
   return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
@@ -225,7 +229,11 @@ bool EnsureVideoProcessor(DxgiCapture::Impl* im, int src_width, int src_height, 
   input_space.YCbCr_Matrix = 1;  // BT.709
   input_space.YCbCr_xvYCC = 0;
   input_space.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-  im->video_context->VideoProcessorSetStreamColorSpace(im->video_processor.Get(), 0, &input_space);
+  // 视频上下文的设置调用同样落在 immediate context 上，必须与回读线程互斥。
+  {
+    std::lock_guard<std::mutex> context_lock(D3d11ImmediateContextMutex());
+    im->video_context->VideoProcessorSetStreamColorSpace(im->video_processor.Get(), 0, &input_space);
+  }
 
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE output_space{};
   output_space.Usage = 0;
@@ -233,7 +241,10 @@ bool EnsureVideoProcessor(DxgiCapture::Impl* im, int src_width, int src_height, 
   output_space.YCbCr_Matrix = 1;  // BT.709
   output_space.YCbCr_xvYCC = 0;
   output_space.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-  im->video_context->VideoProcessorSetOutputColorSpace(im->video_processor.Get(), &output_space);
+  {
+    std::lock_guard<std::mutex> context_lock(D3d11ImmediateContextMutex());
+    im->video_context->VideoProcessorSetOutputColorSpace(im->video_processor.Get(), &output_space);
+  }
 
   D3D11_TEXTURE2D_DESC desc{};
   desc.Width = static_cast<UINT>(im->out_width);
@@ -292,7 +303,11 @@ bool ConvertWithVideoProcessor(DxgiCapture::Impl* im, ID3D11Texture2D* src, ID3D
   stream.PastFrames = 0;
   stream.FutureFrames = 0;
   stream.pInputSurface = input_view.Get();
-  hr = im->video_context->VideoProcessorBlt(im->video_processor.Get(), output_view.Get(), 0, 1, &stream);
+  // 立即上下文与回读线程（CopyResource/Map）共享：必须持锁提交，避免并发使用同一 context。
+  {
+    std::lock_guard<std::mutex> context_lock(D3d11ImmediateContextMutex());
+    hr = im->video_context->VideoProcessorBlt(im->video_processor.Get(), output_view.Get(), 0, 1, &stream);
+  }
   if (FAILED(hr)) {
     *err = "VideoProcessorBlt 失败: " + win::HResultToString(hr);
     return false;

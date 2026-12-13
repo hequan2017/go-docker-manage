@@ -55,7 +55,7 @@ InputInjector::InputInjector() = default;
 InputInjector::~InputInjector() { ReleaseAll(); }
 
 size_t InputInjector::Inject(const uint8_t* data, size_t len) {
-  if (!enabled_ || !data || len == 0) return 0;
+  if (!enabled_.load() || !data || len == 0) return 0;
 
   const size_t count = len / sizeof(InputEvent);
   if (count == 0) {
@@ -67,6 +67,9 @@ size_t InputInjector::Inject(const uint8_t* data, size_t len) {
                  len % sizeof(InputEvent));
   }
 
+  // 整批事件持锁注入：SendInput 本身是微秒级，锁竞争可以忽略；
+  // 同时保证 focus 事件里的 ReleaseAllLocked 与普通按键状态更新原子。
+  std::lock_guard<std::mutex> lock(mutex_);
   size_t applied = 0;
   for (size_t i = 0; i < count; ++i) {
     InputEvent event;
@@ -74,9 +77,9 @@ size_t InputInjector::Inject(const uint8_t* data, size_t len) {
     last_seq_ = event.seq;
     if (InjectOne(event)) {
       ++applied;
-      ++injected_events_;
+      injected_events_.fetch_add(1);
     } else {
-      ++failed_events_;
+      failed_events_.fetch_add(1);
     }
   }
   return applied;
@@ -94,7 +97,7 @@ bool InputInjector::InjectOne(const InputEvent& event) {
     case InputType::kFocus: {
       // 焦点事件：失去焦点（|| flag 为 0）时释放所有按键，避免粘键
       const bool gained = (event.flags & kInputDown) != 0;
-      if (!gained) ReleaseAll();
+      if (!gained) ReleaseAllLocked();  // 已持有 mutex_（Inject 调用链）
       return true;
     }
     default:
@@ -201,6 +204,11 @@ bool InputInjector::InjectMouseWheel(const InputEvent& event) {
 }
 
 void InputInjector::ReleaseAll() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ReleaseAllLocked();
+}
+
+void InputInjector::ReleaseAllLocked() {
   for (unsigned vk : pressed_keys_) {
     const UINT scancode = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
     if (scancode == 0) continue;

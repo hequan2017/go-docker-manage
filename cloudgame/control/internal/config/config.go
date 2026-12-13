@@ -7,9 +7,26 @@ package config
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/zeromicro/go-zero/core/logx"
+)
+
+// 仓库内置的开发默认密钥；CG_ENV=production 时出现任意一个都拒绝启动（P0-1/P0-2）。
+const (
+	DefaultJWTSecret    = "dev-control-jwt-secret"
+	DefaultStreamSecret = "dev-stream-secret"
+	DefaultNodeToken    = "dev-node-token"
+)
+
+// 密钥注入与运行环境相关环境变量；生产部署用它们覆盖配置文件里的默认值。
+const (
+	EnvJWTSecret    = "CG_JWT_SECRET"
+	EnvStreamSecret = "CG_STREAM_SECRET"
+	EnvNodeToken    = "CG_NODE_TOKEN"
+	EnvName         = "CG_ENV"
+	EnvProduction   = "production"
 )
 
 // Config 控制面配置，对应 etc/control.yaml。
@@ -26,6 +43,10 @@ type Config struct {
 	Signaling SignalingConfig `json:",optional"`
 	// Stream 串流令牌（agent / player）签发配置。
 	Stream StreamConfig `json:",optional"`
+	// Wallet 钱包相关开关。
+	Wallet WalletConfig `json:",optional"`
+	// MaxSessionsPerUser 单个用户同时可存在的未结算会话上限（creating/running/arrears），默认 2。
+	MaxSessionsPerUser int `json:",optional"`
 	// NodeAgent 节点代理（Windows 服务）共享令牌配置。
 	NodeAgent NodeAgentConfig `json:",optional"`
 	// WebPlayer 静态播放页目录。
@@ -72,6 +93,13 @@ type StreamConfig struct {
 	TokenTTLSeconds int64 `json:",optional"`
 }
 
+// WalletConfig 钱包配置。
+type WalletConfig struct {
+	// DemoRecharge 是否开放演示充值接口 POST /api/wallet/recharge。
+	// 默认 false（生产必须关闭），本地开发在 control.yaml 里显式置 true。
+	DemoRecharge bool `json:",optional"`
+}
+
 // NodeAgentConfig 节点代理配置。
 type NodeAgentConfig struct {
 	// Token 节点代理轮询任务/回报结果时携带的共享令牌（请求头 X-Node-Token），
@@ -80,6 +108,10 @@ type NodeAgentConfig struct {
 	// Enabled 是否在创建会话时向节点 node-agent 申请预热虚拟机。
 	// 默认 false，保持“创建即 running”的旧行为（便于本地 e2e 与无节点环境）。
 	Enabled bool `json:",optional"`
+	// LaunchAgent 分配虚拟机成功后是否自动调用 node-agent，在 guest 内拉起 cg-agent。
+	// 默认 true，但仅在 Enabled=true 时生效；关闭后保持管理端手动复制 agent 命令的方式。
+	// 用指针区分“未配置”（默认 true）与显式 false。
+	LaunchAgent *bool `json:",optional"`
 	// ImageID 申请虚拟机时使用的系统镜像标识，默认 win11-base。
 	ImageID string `json:",optional"`
 	// TimeoutMs 调用 node-agent 分配/释放/查询接口的超时时间（毫秒），默认 5000。
@@ -147,7 +179,7 @@ func (c *Config) Normalize() error {
 	c.Auth.Secret = strings.TrimSpace(c.Auth.Secret)
 	if c.Auth.Secret == "" {
 		// 开发默认值，便于开箱即用；生产环境必须在配置里替换。
-		c.Auth.Secret = "dev-control-jwt-secret"
+		c.Auth.Secret = DefaultJWTSecret
 	}
 	if c.Auth.ExpireSeconds <= 0 {
 		c.Auth.ExpireSeconds = 7 * 24 * 3600
@@ -163,7 +195,7 @@ func (c *Config) Normalize() error {
 
 	c.Stream.Secret = strings.TrimSpace(c.Stream.Secret)
 	if c.Stream.Secret == "" {
-		c.Stream.Secret = "dev-stream-secret"
+		c.Stream.Secret = DefaultStreamSecret
 	}
 	if c.Stream.PreAuthorizeMinutes <= 0 {
 		c.Stream.PreAuthorizeMinutes = 30
@@ -181,11 +213,15 @@ func (c *Config) Normalize() error {
 	// 节点代理令牌默认值同样只用于开发，生产环境必须替换。
 	c.NodeAgent.Token = strings.TrimSpace(c.NodeAgent.Token)
 	if c.NodeAgent.Token == "" {
-		c.NodeAgent.Token = "dev-node-token"
+		c.NodeAgent.Token = DefaultNodeToken
 	}
 	c.NodeAgent.ImageID = strings.TrimSpace(c.NodeAgent.ImageID)
 	if c.NodeAgent.ImageID == "" {
 		c.NodeAgent.ImageID = "win11-base"
+	}
+	if c.NodeAgent.LaunchAgent == nil {
+		on := true
+		c.NodeAgent.LaunchAgent = &on
 	}
 	if c.NodeAgent.TimeoutMs <= 0 {
 		c.NodeAgent.TimeoutMs = 5000
@@ -199,6 +235,14 @@ func (c *Config) Normalize() error {
 	}
 	if c.NodeAgent.ReadyTimeoutSeconds <= 0 {
 		c.NodeAgent.ReadyTimeoutSeconds = 90
+	}
+
+	// 每用户未结算会话上限，默认 2；上限过小会挡住正常用户，过大等于没有限制。
+	if c.MaxSessionsPerUser <= 0 {
+		c.MaxSessionsPerUser = 2
+	}
+	if c.MaxSessionsPerUser > 100 {
+		c.MaxSessionsPerUser = 100
 	}
 
 	c.WebPlayer.Dir = strings.TrimSpace(c.WebPlayer.Dir)
@@ -260,6 +304,64 @@ func (c *Config) Normalize() error {
 		c.Log.Mode = "console"
 	}
 	return nil
+}
+
+// ApplyEnvOverrides 用环境变量覆盖三处共享密钥（配置结构不变，只做注入与校验）：
+//
+//   - CG_JWT_SECRET / CG_STREAM_SECRET / CG_NODE_TOKEN 非空时覆盖配置文件里的同名密钥；
+//   - CG_ENV=production 时，任意一处仍是仓库默认值即返回错误，调用方应直接退出；
+//   - 非生产环境仍在使用默认值时返回告警文案，由 main 打成 WARN。
+//
+// 该函数必须在 Normalize 之后调用，保证配置文件缺省时也能识别出默认值。
+func (c *Config) ApplyEnvOverrides() ([]string, error) {
+	if v := strings.TrimSpace(os.Getenv(EnvJWTSecret)); v != "" {
+		c.Auth.Secret = v
+	}
+	if v := strings.TrimSpace(os.Getenv(EnvStreamSecret)); v != "" {
+		c.Stream.Secret = v
+	}
+	if v := strings.TrimSpace(os.Getenv(EnvNodeToken)); v != "" {
+		c.NodeAgent.Token = v
+	}
+
+	defaulted := make([]string, 0, 3)
+	if c.Auth.Secret == DefaultJWTSecret {
+		defaulted = append(defaulted, "Auth.Secret（JWT）")
+	}
+	if c.Stream.Secret == DefaultStreamSecret {
+		defaulted = append(defaulted, "Stream.Secret（串流令牌）")
+	}
+	if c.NodeAgent.Token == DefaultNodeToken {
+		defaulted = append(defaulted, "NodeAgent.Token（节点共享令牌）")
+	}
+	if len(defaulted) == 0 {
+		return nil, nil
+	}
+
+	if isProductionEnv(os.Getenv(EnvName)) {
+		return nil, fmt.Errorf("生产环境（CG_ENV=production）禁止使用仓库默认密钥：%s；请通过环境变量 %s/%s/%s 或配置文件注入随机密钥后重启",
+			strings.Join(defaulted, "、"), EnvJWTSecret, EnvStreamSecret, EnvNodeToken)
+	}
+	warnings := make([]string, 0, len(defaulted))
+	for _, item := range defaulted {
+		warnings = append(warnings, fmt.Sprintf("%s 仍在使用仓库默认值，仅限开发环境；生产请设置 CG_ENV=production 并注入随机密钥", item))
+	}
+	return warnings, nil
+}
+
+// isProductionEnv 判断 CG_ENV 是否表示生产环境，兼容 production / prod。
+func isProductionEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case EnvProduction, "prod":
+		return true
+	default:
+		return false
+	}
+}
+
+// LaunchAgentEnabled 是否在分配虚拟机后自动拉起 guest agent；未配置时按默认 true 处理。
+func (c NodeAgentConfig) LaunchAgentEnabled() bool {
+	return c.LaunchAgent == nil || *c.LaunchAgent
 }
 
 // AllowedOriginSet 返回允许跨域来源的集合，便于中间件 O(1) 判断。

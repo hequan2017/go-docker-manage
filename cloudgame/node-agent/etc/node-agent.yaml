@@ -3,7 +3,7 @@
 # 磁盘布局见 cloudgame/docs/node-runtime.md。
 
 Name: cloudgame-node-agent
-ListenOn: 0.0.0.0:8091
+ListenOn: 0.0.0.0:8091   # 远程控制面访问需 0.0.0.0；仅本机调试可改 127.0.0.1
 
 # 节点标识：控制面心跳、虚拟机名前缀都会用到，同一控制面下必须唯一。
 NodeID: node-1
@@ -64,13 +64,17 @@ ColdStartEstimateSeconds: 40
 # GuestPassword: "请改用 GuestCredentialFile 或环境变量"
 # GuestCredentialFile: C:\cg\guest-credential.json
 ResetScriptPath: C:\cg\reset-session.ps1
+# guest 内 cg-agent 可执行文件：POST /api/vms/{name}/launch 通过 PowerShell Direct 启动它。
+AgentExe: C:\cg\agent\cg-agent.exe
+# 在 guest 内启动 cg-agent 的超时（秒）；含 PowerShell Direct 往返与进程存活自检。
+LaunchTimeoutSeconds: 15
 
 # 控制面心跳：ControlURL 为空则关闭上报，失败只记日志。
 # 接入控制面后取消注释并改成实际地址，例如 http://10.0.0.5:8090。
 ControlURL: ""
-Token: ""
+Token: "dev-node-token"   # 控制面心跳 Bearer；与 control NodeAgent.Token 一致
 # 入站管理接口共享令牌；非空时 /api/* 需要 Authorization: Bearer <token>。
-APIToken: ""
+APIToken: "dev-node-token"
 HeartbeatSeconds: 10
 
 PowerShellPath: powershell.exe

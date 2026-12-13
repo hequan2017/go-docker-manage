@@ -134,6 +134,7 @@ const QUALITY_LABELS = {
   '1080p60': '1080p60',
   '2k60': '2K60',
   '2k144': '2K144',
+  '4k60': '4K60',
   '4k144': '4K144',
 }
 
@@ -159,6 +160,7 @@ const STATUS_MAP = {
   node: {
     online: { label: '在线', type: 'success', tone: 'success' },
     healthy: { label: '健康', type: 'success', tone: 'success' },
+    degraded: { label: '降级', type: 'warning', tone: 'warning' },
     offline: { label: '离线', type: 'info', tone: 'gray' },
     unhealthy: { label: '异常', type: 'danger', tone: 'danger' },
     maintenance: { label: '维护中', type: 'warning', tone: 'warning' },

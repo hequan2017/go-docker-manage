@@ -208,7 +208,68 @@ func scriptSoftReset(req SoftResetRequest) string {
 	return b.String()
 }
 
-// scriptValidateSessionDisk 删除 L2 前校验：必须是 Differencing、有 ParentPath、父盘存在且与期望一致。
+// scriptLaunchAgent 通过 PowerShell Direct 在 guest 内启动 cg-agent。
+//
+// 所有外部参数先用 psQuote 转义成 PowerShell 变量，再通过 -ArgumentList 逐项传入 guest，
+// 避免 token/URL 中的特殊字符被 PowerShell 二次解析。guest 内按 --session 判断幂等：
+// 已有相同 sessionNo 的进程直接返回 already|pid；force=true 时先 Stop-Process 再启动。
+func scriptLaunchAgent(req LaunchRequest) string {
+	var b strings.Builder
+	b.WriteString(prologue)
+	b.WriteString("$vmName = " + psQuote(req.VMName) + "\r\n")
+	b.WriteString("$agentExe = " + psQuote(req.AgentExe) + "\r\n")
+	b.WriteString("$sessionNo = " + psQuote(req.SessionNo) + "\r\n")
+	b.WriteString("$signalingUrl = " + psQuote(req.SignalingURL) + "\r\n")
+	b.WriteString("$agentToken = " + psQuote(req.Token) + "\r\n")
+	b.WriteString(fmt.Sprintf("$width = %d\r\n", req.Width))
+	b.WriteString(fmt.Sprintf("$height = %d\r\n", req.Height))
+	b.WriteString(fmt.Sprintf("$fps = %d\r\n", req.FPS))
+	b.WriteString(fmt.Sprintf("$bitrate = %d\r\n", req.BitrateKbps))
+	b.WriteString(fmt.Sprintf("$force = $%t\r\n", req.Force))
+	b.WriteString("$guestUser = " + psQuote(req.GuestUser) + "\r\n")
+	b.WriteString("$secure = ConvertTo-SecureString " + psQuote(req.GuestPassword) + " -AsPlainText -Force\r\n")
+	b.WriteString("$cred = New-Object System.Management.Automation.PSCredential($guestUser, $secure)\r\n")
+	b.WriteString("try {\r\n")
+	// 参数逐项传入；guest 内再拼 --signaling/--session/...，避免任何字符串插值。
+	b.WriteString("    $result = Invoke-Command -VMName $vmName -Credential $cred -ErrorAction Stop -ArgumentList $agentExe, $sessionNo, $signalingUrl, $agentToken, $width, $height, $fps, $bitrate, $force -ScriptBlock {\r\n")
+	b.WriteString("        param($exe, $sid, $signaling, $token, $width, $height, $fps, $bitrate, $force)\r\n")
+	b.WriteString("        if (-not (Test-Path -LiteralPath $exe)) { throw ('cg-agent not found: ' + $exe) }\r\n")
+	b.WriteString("        $agentArgs = @('--signaling', $signaling, '--session', $sid, '--token', $token, '--width', [string]$width, '--height', [string]$height, '--fps', [string]$fps, '--bitrate', [string]$bitrate)\r\n")
+	b.WriteString("        $exeName = Split-Path -Leaf $exe\r\n")
+	// 只匹配 --session <sessionNo>，避免 token/日志中恰好包含同一串时误判。
+	b.WriteString("        $sessionPattern = '--session\\s+\"?(' + [regex]::Escape($sid) + ')\"?(\\s|$)'\r\n")
+	b.WriteString("        $agents = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $exeName })\r\n")
+	b.WriteString("        $current = $null\r\n")
+	b.WriteString("        foreach ($proc in $agents) {\r\n")
+	b.WriteString("            if ($proc.CommandLine -and $proc.CommandLine -match $sessionPattern) { $current = $proc; break }\r\n")
+	b.WriteString("        }\r\n")
+	b.WriteString("        if ($null -ne $current -and -not $force) {\r\n")
+	b.WriteString("            Write-Output ('already|' + $current.ProcessId)\r\n")
+	b.WriteString("            return\r\n")
+	b.WriteString("        }\r\n")
+	b.WriteString("        if ($force -and $agents.Count -gt 0) {\r\n")
+	b.WriteString("            foreach ($proc in $agents) { Stop-Process -Id $proc.ProcessId -Force -ErrorAction Stop }\r\n")
+	b.WriteString("            $deadline = (Get-Date).AddSeconds(5)\r\n")
+	b.WriteString("            while ((Get-Date) -lt $deadline) {\r\n")
+	b.WriteString("                $agents = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $exeName })\r\n")
+	b.WriteString("                if ($agents.Count -eq 0) { break }\r\n")
+	b.WriteString("                Start-Sleep -Milliseconds 200\r\n")
+	b.WriteString("            }\r\n")
+	b.WriteString("            if ($agents.Count -gt 0) { throw ('old cg-agent did not exit in 5s') }\r\n")
+	b.WriteString("        }\r\n")
+	b.WriteString("        $proc = Start-Process -FilePath $exe -ArgumentList $agentArgs -WorkingDirectory (Split-Path -Parent $exe) -PassThru -ErrorAction Stop\r\n")
+	b.WriteString("        Start-Sleep -Milliseconds 800\r\n")
+	b.WriteString("        $proc.Refresh()\r\n")
+	b.WriteString("        if ($proc.HasExited) { throw ('cg-agent exited immediately, exit code ' + $proc.ExitCode) }\r\n")
+	b.WriteString("        Write-Output ('started|' + $proc.Id)\r\n")
+	b.WriteString("    }\r\n")
+	b.WriteString("    Write-Output $result\r\n")
+	b.WriteString("}\r\n")
+	b.WriteString(failBlock(""))
+	return b.String()
+}
+
+// scriptValidateSessionDisk 删除 L2 前校验：必须是 Differencing、有 ParentPath 且父盘存在。
 // 防止路径配置错误时误删基础镜像/系统盘，或把 VM 留在缺盘状态。
 func scriptValidateSessionDisk(diskPath string) string {
 	var b strings.Builder

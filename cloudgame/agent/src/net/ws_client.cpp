@@ -24,7 +24,9 @@ namespace net {
 namespace {
 
 constexpr const char* kAcceptGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-constexpr size_t kMaxFramePayload = 8u * 1024 * 1024;  // 单帧上限，防异常对端
+// 单帧/分片消息上限：与 signaling（handler/ws.go 的 1<<20）和 player（1 MiB）对齐。
+// 目前最大的消息是 SDP，远小于 1 MiB。
+constexpr size_t kMaxFramePayload = 1u << 20;  // 1 MiB
 constexpr int kConnectTimeoutMs = 5000;
 constexpr int kRecvTimeoutMs = 200;   // SO_RCVTIMEO，用于快速响应停止
 constexpr int kSendTimeoutMs = 2000;
@@ -255,6 +257,12 @@ void WsClient::ThreadMain() {
     std::string err;
     if (!ConnectOnce(&err)) {
       SetLastError(err);
+      if (fatal_code_.load() != 0) {
+        // 令牌失效/被拒绝（HTTP 401/403）：重连不会成功，停止并让上层退出。
+        CG_LOG_ERROR("信令连接不可恢复（%d）：%s；停止自动重连", fatal_code_.load(), err.c_str());
+        if (cb_.on_closed) cb_.on_closed(err);
+        break;
+      }
       // 指数退避：0.5s, 1s, 2s, 4s, 8s, 上限 10s，带 ±20% 抖动
       int delay = 500;
       for (int i = 0; i < std::min(attempt, 5); ++i) delay *= 2;
@@ -291,6 +299,12 @@ void WsClient::ThreadMain() {
     state_cv_.notify_all();
 
     if (!running_.load()) break;
+    if (fatal_code_.load() != 0) {
+      // 4001（同角色重复连接互踢）/ 4004（协议错误）：继续重连只会无限刷日志，交由上层退出。
+      CG_LOG_ERROR("信令关闭码 %d 不可恢复，停止自动重连并退出", fatal_code_.load());
+      if (cb_.on_closed) cb_.on_closed(last_error());
+      break;
+    }
     if (was_connected) {
       CG_LOG_WARN("信令连接断开：%s", last_error().c_str());
       if (cb_.on_closed) cb_.on_closed(last_error());
@@ -447,6 +461,10 @@ bool WsClient::Handshake(std::string* err) {
   const int status = std::atoi(head.substr(status_pos + 1, 3).c_str());
   if (status != 101) {
     *err = "信令拒绝 WebSocket 升级（HTTP " + std::to_string(status) + "）: " + head.substr(0, 300);
+    if (status == 401 || status == 403) {
+      // 令牌缺失/失效/角色不匹配：重连不会成功，按不可恢复处理。
+      MarkFatal(status, *err);
+    }
     return false;
   }
 
@@ -668,11 +686,16 @@ bool WsClient::RecvLoop() {
       case 0x8: {  // close
         SendFrame(0x8, payload.data(), payload.size());
         std::string reason = "服务端关闭连接";
+        int code = 0;
         if (payload.size() >= 2) {
-          const int code = (payload[0] << 8) | payload[1];
+          code = (payload[0] << 8) | payload[1];
           reason += "（code=" + std::to_string(code) + "）";
         }
         SetLastError(reason);
+        if (code == 4001 || code == 4004) {
+          // 与 player 的 StopReconnecting 语义对齐：4001 同会话重复登录、4004 协议错误都不可恢复。
+          MarkFatal(code, reason);
+        }
         return false;
       }
       case 0x9: {  // ping -> pong
@@ -691,6 +714,11 @@ bool WsClient::RecvLoop() {
 void WsClient::SetLastError(const std::string& error) {
   std::lock_guard<std::mutex> lock(state_mutex_);
   last_error_ = error;
+}
+
+void WsClient::MarkFatal(int code, const std::string& reason) {
+  fatal_code_.store(code);
+  CG_LOG_ERROR("信令不可恢复（%d）：%s；停止自动重连", code, reason.c_str());
 }
 
 std::string WsClient::last_error() const {

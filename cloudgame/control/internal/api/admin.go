@@ -377,6 +377,7 @@ func (s *Server) handleAdminDeleteGame(w http.ResponseWriter, r *http.Request) {
 // nodePayload 管理端节点创建/更新请求。
 type nodePayload struct {
 	Name      *string `json:"name"`
+	AgentKey  *string `json:"agentKey"`
 	Region    *string `json:"region"`
 	Host      *string `json:"host"`
 	AgentPort *int    `json:"agentPort"`
@@ -385,6 +386,39 @@ type nodePayload struct {
 	Capacity  *int    `json:"capacity"`
 	GPUModel  *string `json:"gpuModel"`
 	GPUCount  *int    `json:"gpuCount"`
+}
+
+// normalizeAgentKey 规范化 node-agent 节点标识：允许为空；非空时最长 64 字符，
+// 字符集与 node-agent 的 NodeID 校验一致（字母/数字/点/下划线/连字符）。
+func normalizeAgentKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return "", nil
+	}
+	if len(key) > 64 {
+		return "", errors.New("agentKey 长度不能超过 64 个字符")
+	}
+	for _, r := range key {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '-', r == '_', r == '.':
+		default:
+			return "", fmt.Errorf("agentKey 只能包含字母、数字、点、下划线和连字符，当前为 %q", key)
+		}
+	}
+	return key, nil
+}
+
+// agentKeyTaken 判断 agentKey 是否已被其他节点占用；空值不参与判重（多个节点可都不配置）。
+func (s *Server) agentKeyTaken(key string, excludeID int64) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	var n int64
+	if err := s.db.Model(&store.Node{}).Where("agent_key = ? AND id <> ?", key, excludeID).Count(&n).Error; err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // normalizeAgentURL 校验并规范化节点 node-agent 地址；空字符串表示未接入虚拟机池。
@@ -402,7 +436,7 @@ func normalizeAgentURL(raw string) (string, error) {
 
 // validNodeStatus 校验节点状态。
 func validNodeStatus(status string) bool {
-	return status == store.NodeOnline || status == store.NodeOffline
+	return status == store.NodeOnline || status == store.NodeDegraded || status == store.NodeOffline
 }
 
 // validateNodeFields 校验端口与容量，返回规范化后的状态。
@@ -465,8 +499,17 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		status = strings.ToLower(strings.TrimSpace(*p.Status))
 	}
 	if !validNodeStatus(status) {
-		writeErr(w, CodeBadRequest, "status 只能是 online 或 offline")
+		writeErr(w, CodeBadRequest, "status 只能是 online、degraded 或 offline")
 		return
+	}
+	agentKey := ""
+	if p.AgentKey != nil {
+		key, err := normalizeAgentKey(*p.AgentKey)
+		if err != nil {
+			writeErr(w, CodeBadRequest, err.Error())
+			return
+		}
+		agentKey = key
 	}
 	var dup int64
 	if err := s.db.Model(&store.Node{}).Where("name = ?", name).Count(&dup).Error; err != nil {
@@ -477,8 +520,15 @@ func (s *Server) handleAdminCreateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, CodeConflict, "同名节点已存在")
 		return
 	}
+	if taken, err := s.agentKeyTaken(agentKey, 0); err != nil {
+		respondError(w, err)
+		return
+	} else if taken {
+		writeErr(w, CodeConflict, "agentKey 已被其他节点使用")
+		return
+	}
 
-	node := store.Node{Name: name, Host: host, AgentPort: port, Capacity: capacity, Status: status, GPUCount: 1}
+	node := store.Node{Name: name, AgentKey: agentKey, Host: host, AgentPort: port, Capacity: capacity, Status: status, GPUCount: 1}
 	if p.Region != nil {
 		node.Region = strings.TrimSpace(*p.Region)
 	}
@@ -554,6 +604,21 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if p.Region != nil {
 		node.Region = strings.TrimSpace(*p.Region)
 	}
+	if p.AgentKey != nil {
+		key, err := normalizeAgentKey(*p.AgentKey)
+		if err != nil {
+			writeErr(w, CodeBadRequest, err.Error())
+			return
+		}
+		if taken, err := s.agentKeyTaken(key, node.ID); err != nil {
+			respondError(w, err)
+			return
+		} else if taken {
+			writeErr(w, CodeConflict, "agentKey 已被其他节点使用")
+			return
+		}
+		node.AgentKey = key
+	}
 	if p.AgentURL != nil {
 		agentURL, err := normalizeAgentURL(*p.AgentURL)
 		if err != nil {
@@ -587,7 +652,7 @@ func (s *Server) handleAdminUpdateNode(w http.ResponseWriter, r *http.Request) {
 	if p.Status != nil {
 		status := strings.ToLower(strings.TrimSpace(*p.Status))
 		if !validNodeStatus(status) {
-			writeErr(w, CodeBadRequest, "status 只能是 online 或 offline")
+			writeErr(w, CodeBadRequest, "status 只能是 online、degraded 或 offline")
 			return
 		}
 		node.Status = status
@@ -724,10 +789,16 @@ func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request)
 	}
 	userIDs := make([]int64, 0, len(list))
 	seen := make(map[int64]struct{}, len(list))
+	nodeIDs := make([]int64, 0, len(list))
+	seenNodes := make(map[int64]struct{}, len(list))
 	for i := range list {
 		if _, ok := seen[list[i].UserID]; !ok {
 			seen[list[i].UserID] = struct{}{}
 			userIDs = append(userIDs, list[i].UserID)
+		}
+		if _, ok := seenNodes[list[i].NodeID]; !ok {
+			seenNodes[list[i].NodeID] = struct{}{}
+			nodeIDs = append(nodeIDs, list[i].NodeID)
 		}
 	}
 	names := make(map[int64]string, len(userIDs))
@@ -741,10 +812,23 @@ func (s *Server) handleAdminListSessions(w http.ResponseWriter, r *http.Request)
 			names[users[i].ID] = users[i].Username
 		}
 	}
+	// 会话视图补充节点的 agentKey，方便管理端直接对应到 node-agent 的 NodeID。
+	agentKeys := make(map[int64]string, len(nodeIDs))
+	if len(nodeIDs) > 0 {
+		var nodes []store.Node
+		if err := s.db.Select("id", "agent_key").Where("id IN ?", nodeIDs).Find(&nodes).Error; err != nil {
+			respondError(w, err)
+			return
+		}
+		for i := range nodes {
+			agentKeys[nodes[i].ID] = nodes[i].AgentKey
+		}
+	}
 	views := make([]sessionView, 0, len(list))
 	for i := range list {
 		v := sessionViewOf(&list[i])
 		v.Username = names[list[i].UserID]
+		v.AgentKey = agentKeys[list[i].NodeID]
 		views = append(views, v)
 	}
 	writeOK(w, views)
@@ -757,7 +841,7 @@ func (s *Server) handleAdminKillSession(w http.ResponseWriter, r *http.Request) 
 		respondError(w, err)
 		return
 	}
-	out, err := s.settleAndClose(id, "管理员强制结束")
+	out, _, err := s.settleAndClose(id, "管理员强制结束", nil)
 	if err != nil {
 		respondError(w, err)
 		return

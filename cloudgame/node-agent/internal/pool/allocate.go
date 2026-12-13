@@ -71,6 +71,9 @@ func (p *Pool) Allocate(ctx context.Context, sessionID, imageID, gameID string) 
 	if sessionID == "" {
 		return nil, fmt.Errorf("%w：sessionId 不能为空", ErrInvalidArgument)
 	}
+	if len(sessionID) > 128 {
+		return nil, fmt.Errorf("%w：sessionId 长度不能超过 128", ErrInvalidArgument)
+	}
 	if !validID(imageID) || !validID(gameID) {
 		return nil, fmt.Errorf("%w：imageId/gameId 非法（%q/%q）", ErrInvalidArgument, imageID, gameID)
 	}
@@ -328,6 +331,10 @@ func (p *Pool) shouldHardResetLocked(vm *VM) bool {
 }
 
 func (p *Pool) softReset(name, sessionID string) error {
+	if trimSpace(sessionID) == "" {
+		// 管理端对 ready 实例执行重置时没有会话 ID，guest 脚本仍需要一个日志标识。
+		sessionID = "manual-" + name
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), p.opts.SoftResetTimeout)
 	defer cancel()
 	start := p.now()

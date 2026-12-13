@@ -44,11 +44,16 @@ class App {
   void HandleReady(const json::Value& message);
   void HandleClientReady(const json::Value& message);
   void HandlePeerJoined(const json::Value& message);
+  void HandlePeerLeft();
   void HandleRequestKeyframe();
   void HandlePing(const json::Value& message);
   void HandlePong(const json::Value& message);
 
   void StartTransport(const std::vector<IceServerConfig>& ice_servers);
+  // 对端确认在场后的统一入口：补发 stream-info，再按传输模式启动协商/媒体
+  void OnPeerAvailable(const std::string& trigger, bool resend_stream_info);
+  // 握手静默超时告警（offer 无 answer / stream-info 无 client-ready），由 Run 循环驱动
+  void CheckHandshakeTimeouts(int64_t now_ms);
   void StartMedia();
   void StopMedia();
   void SendStreamInfo();
@@ -85,6 +90,7 @@ class App {
   bool quit_ = false;
   std::string quit_reason_;
   int exit_code_ = 0;
+  std::atomic<bool> quit_requested_{false};
 
   std::thread capture_thread_;
   std::thread send_thread_;
@@ -93,7 +99,15 @@ class App {
 
   std::string peer_host_;
   uint16_t peer_port_ = 0;
-  bool peer_address_ready_ = false;
+  bool peer_address_ready_ = false;    // 仅信令线程访问
+  bool peer_joined_pending_ = false;   // peer-joined 早于 ready（仅信令线程访问）
+
+  // 握手超时告警状态：信令线程写、Run/主线程读，用 atomic 避免竞争
+  std::atomic<int64_t> udp_wait_since_ms_{0};
+  std::atomic<int64_t> offer_wait_since_ms_{0};
+  std::atomic<int64_t> last_handshake_warn_ms_{0};
+  std::atomic<bool> remote_answer_seen_{false};
+  std::atomic<bool> peer_session_active_{false};  // 对端在会话中（peer-joined 置位，peer-left 清除）
 };
 
 }  // namespace cg

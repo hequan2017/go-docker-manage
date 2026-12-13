@@ -27,7 +27,7 @@ func TestNormalizeDefaults(t *testing.T) {
 	if err := c.Normalize(); err != nil {
 		t.Fatalf("Normalize 失败: %v", err)
 	}
-	if c.ListenOn != "0.0.0.0:8091" {
+	if c.ListenOn != "127.0.0.1:8091" {
 		t.Fatalf("ListenOn 默认值错误: %q", c.ListenOn)
 	}
 	if c.NodeID != "node-1" || c.NodeName != "node-1" {

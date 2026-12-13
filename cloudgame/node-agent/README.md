@@ -113,6 +113,8 @@ GOOS=windows GOARCH=amd64 go build -o cg-node-agent.exe ./cloudgame/node-agent
 | `GuestUser` / `GuestPassword` | 空 | PowerShell Direct 凭据；未配置时释放自动走硬重置。 |
 | `GuestCredentialFile` | 空 | guest 凭据 JSON 文件，优先于上两项；建议 ACL 限制。 |
 | `ResetScriptPath` | `C:\cg\reset-session.ps1` | **guest 内**软重置脚本路径。 |
+| `AgentExe` | `C:\cg\agent\cg-agent.exe` | **guest 内** cg-agent 路径；`launch` 接口启动它。 |
+| `LaunchTimeoutSeconds` | `15` | 通过 PowerShell Direct 在 guest 内启动 cg-agent 的超时。 |
 | `ControlURL` / `Token` | 空 | 控制面地址与 Bearer Token；为空关闭心跳。 |
 | `HeartbeatSeconds` | `10` | 心跳间隔。 |
 | `APIToken` | 空 | 入站共享令牌；非空时 `/api/*` 需要 `Authorization: Bearer`。 |
@@ -201,6 +203,7 @@ Content-Type: application/json
 {"activeSessions":2,"capacity":8,"status":"online"}
 ```
 
+- 控制面按 `Authorization: Bearer {Token}` 常量时间校验（见 [`../docs/integration.md`](../docs/integration.md) §1）；node-agent 现有实现已按该格式发送，无需额外字段；
 - `activeSessions` = 当前 `allocated` 数量；`capacity` = `MaxVMs`；
 - 连续创建/重置失败 ≥3 次时 `status=degraded`，恢复后自动变回 `online`；
 - 未配置不报；请求失败只记 `logx.Errorf`，不阻塞池操作，下一周期自动重试。
@@ -215,6 +218,7 @@ Content-Type: application/json
 | GET | `/api/pool` | 各池 `ready/allocated/creating/resetting/failed`、`capacity`、`prewarmTarget`。 |
 | GET | `/api/vms` | 全部 VM 快照与池汇总。 |
 | POST | `/api/vms` | 分配；命中返回 200，池空返回 202 + 排队信息。 |
+| POST | `/api/vms/{name}/launch` | 在已分配的 VM 内启动 cg-agent；同一 `sessionNo` 幂等。 |
 | POST | `/api/vms/{name}/release` | 释放；默认软重置回池，`{"reset":false}` 丢弃重建。 |
 | POST | `/api/vms/{name}/reset?hard=1` | 管理端重置；`hard=1` 后台硬重置，默认软重置。 |
 | DELETE | `/api/vms/{name}?deleteDisk=true` | 销毁 VM，默认删除 L2 差分盘。 |
@@ -235,6 +239,36 @@ Content-Type: application/json
 池空时 HTTP 202，`queued=true` 并带 `estimatedReadySeconds`；控制面应轮询 `GET /api/vms` 或重试分配。
 `guestHost` 当前留空，由控制面通过 guest agent 注册/心跳获取地址。
 
+### 在 guest 内启动 cg-agent
+
+`POST /api/vms/{name}/launch` 在**已分配**（`state=allocated`）的虚拟机内通过 PowerShell Direct 启动
+`AgentExe`，参数为
+`--signaling <url> --session <sessionNo> --token <token> --width ... --height ... --fps ... --bitrate ...`。
+
+```json
+{
+  "sessionNo": "CG202612130001",
+  "signalingUrl": "ws://10.0.0.5:8443/ws",
+  "token": "<agent token>",
+  "width": 1920, "height": 1080, "fps": 60, "bitrateKbps": 15000,
+  "gameId": "3",
+  "force": false
+}
+```
+
+成功返回：
+
+```json
+{"ok":true,"vmName":"cg-node-1-0001","sessionNo":"CG202612130001","pid":4321,"already":false}
+```
+
+- 幂等：guest 内已有命令行含相同 `--session <sessionNo>` 的 cg-agent 时返回 `already=true`（带已有 PID），不会重复拉起；
+- `force=true` 时先 `Stop-Process` 结束 guest 内同 `AgentExe` 的已有进程（最多等 5 秒），再启动；
+- `width/height` 缺省 1920x1080（必须为正偶数），`fps` 缺省 60，`bitrateKbps` 缺省 15000；
+- 虚拟机不存在返回 404，未分配/状态不是 `allocated` 返回 409；
+- 未配置 guest 凭据返回 **412** 与中文提示；超时返回 504，PowerShell Direct/启动失败返回 500 并带原因；
+- 启动后约 800ms 自检进程存活，进程立即退出（例如缺 DLL）会按失败返回。
+
 PowerShell 调用示例：
 
 ```powershell
@@ -246,6 +280,16 @@ Invoke-RestMethod "$base/api/pool" -Headers $headers
 $body = '{"sessionId":"demo-1","imageId":"win11-base","gameId":"default"}'
 $alloc = Invoke-RestMethod "$base/api/vms" -Method Post -ContentType application/json -Body $body -Headers $headers
 $alloc.data.vmName
+
+# 在 guest 内启动 cg-agent（同一 sessionNo 重复调用返回 already=true）
+$launch = @{
+  sessionNo    = "CG202612130001"
+  signalingUrl = "ws://10.0.0.5:8443/ws"
+  token        = "<agent token>"
+  width        = 1920; height = 1080; fps = 60; bitrateKbps = 15000
+  gameId       = "3"
+} | ConvertTo-Json
+Invoke-RestMethod "$base/api/vms/$($alloc.data.vmName)/launch" -Method Post -ContentType application/json -Body $launch -Headers $headers
 
 # 释放：默认软重置；请求体传空对象，避免部分客户端不发 POST 体
 Invoke-RestMethod "$base/api/vms/$($alloc.data.vmName)/release" -Method Post -ContentType application/json -Body '{}' -Headers $headers

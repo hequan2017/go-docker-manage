@@ -32,7 +32,8 @@ class D3D11VideoFrameBuffer : public webrtc::VideoFrameBuffer {
   int height() const override { return height_; }
 
   void* texture() const { return texture_; }
-  // 回读 NV12（TODO: NVENC SDK + CUDA 互操作接入后改为显存直送）
+  // 回读 NV12（TODO: NVENC SDK + CUDA 互操作接入后改为显存直送）。
+  // 内部用进程级 D3D11 立即上下文锁与采集线程的 VideoProcessorBlt 串行化（见 util/d3d11_context_lock.h）。
   bool ReadbackNv12(std::vector<uint8_t>* out, std::string* err);
 
  private:

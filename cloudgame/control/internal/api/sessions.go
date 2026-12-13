@@ -60,14 +60,16 @@ type heartbeatResp struct {
 
 // sessionView 会话对外视图。
 type sessionView struct {
-	ID                    int64      `json:"id"`
-	SessionNo             string     `json:"sessionNo"`
-	UserID                int64      `json:"userId"`
-	Username              string     `json:"username,omitempty"`
-	GameID                int64      `json:"gameId"`
-	GameName              string     `json:"gameName"`
-	NodeID                int64      `json:"nodeId"`
-	NodeName              string     `json:"nodeName"`
+	ID        int64  `json:"id"`
+	SessionNo string `json:"sessionNo"`
+	UserID    int64  `json:"userId"`
+	Username  string `json:"username,omitempty"`
+	GameID    int64  `json:"gameId"`
+	GameName  string `json:"gameName"`
+	NodeID    int64  `json:"nodeId"`
+	NodeName  string `json:"nodeName"`
+	// AgentKey 节点 node-agent 标识；仅管理端会话列表回填，便于按节点代理排查。
+	AgentKey              string     `json:"agentKey,omitempty"`
 	VMName                string     `json:"vmName,omitempty"`
 	EstimatedReadySeconds int        `json:"estimatedReadySeconds,omitempty"`
 	Status                string     `json:"status"`
@@ -193,6 +195,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return errNotFound("游戏已下架")
 		}
 
+		prepaid := game.PricePerMinuteCents * int64(s.cfg.Stream.PreAuthorizeMinutes)
+		// P1-8：单用户未结算会话数量上限；P1-4：预授权按用户累计占用，
+		// 避免同一笔余额同时开多个会话（冻结列暂不启用，用累计预授权做等价的额度校验）。
+		var booked struct {
+			Count int64
+			Total int64
+		}
+		if err := tx.Model(&store.Session{}).
+			Select("COUNT(*) AS count, COALESCE(SUM(prepaid_cents), 0) AS total").
+			Where("user_id = ? AND status IN ?", user.ID,
+				[]string{store.SessionCreating, store.SessionRunning, store.SessionArrears}).
+			Scan(&booked).Error; err != nil {
+			return err
+		}
+		sessionLimit := s.cfg.MaxSessionsPerUser
+		if sessionLimit <= 0 {
+			sessionLimit = 2
+		}
+		if booked.Count >= int64(sessionLimit) {
+			return errConflict("每位用户同时最多 %d 个未结算会话，请先结束现有会话", sessionLimit)
+		}
+
 		// 预授权只校验余额，不冻结、不扣款；心跳才逐分钟计费。
 		var wallet store.Wallet
 		if err := tx.First(&wallet, "user_id = ?", user.ID).Error; err != nil {
@@ -201,9 +225,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			}
 			wallet = store.Wallet{UserID: user.ID}
 		}
-		prepaid := game.PricePerMinuteCents * int64(s.cfg.Stream.PreAuthorizeMinutes)
-		if wallet.BalanceCents < prepaid {
-			return errInsufficient("余额不足：%d 分钟预授权需要 %s，当前余额 %s", s.cfg.Stream.PreAuthorizeMinutes, yuan(prepaid), yuan(wallet.BalanceCents))
+		if booked.Total+prepaid > wallet.BalanceCents {
+			return errInsufficient("余额不足：已有 %d 个未结算会话预授权 %s，本次还需 %s，当前余额 %s",
+				booked.Count, yuan(booked.Total), yuan(prepaid), yuan(wallet.BalanceCents))
 		}
 
 		node, err := s.reserveNode(tx, req.Region, user.ID)
@@ -266,7 +290,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		if alloc.Accepted {
 			// 池空：记录虚拟机名与预计时间，后台轮询到 ready/allocated 后再置 running 计费。
-			if markErr := s.markSessionAllocating(sess, alloc.VMName, alloc.EstimatedReadySeconds); markErr != nil {
+			if markErr := s.markSessionVM(sess, alloc.VMName, alloc.EstimatedReadySeconds); markErr != nil {
 				s.releaseVMAsync(sess.NodeID, alloc.VMName)
 				if errors.Is(markErr, errSessionLost) {
 					writeErr(w, CodeSessionState, "会话已结束，虚拟机已释放")
@@ -279,7 +303,24 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			logx.Infof("创建会话 %s：节点 %s 池空排队，虚拟机=%s 预计 %d 秒就绪",
 				sess.SessionNo, sess.NodeName, alloc.VMName, alloc.EstimatedReadySeconds)
 		} else {
-			// 池命中：立即 running 并开始计费。
+			// 池命中：先记录虚拟机名（失败回滚时据此释放 VM），再在 guest 内拉起 agent，
+			// 拉起成功后才置 running 开始计费。
+			if markErr := s.markSessionVM(sess, alloc.VMName, 0); markErr != nil {
+				s.releaseVMAsync(sess.NodeID, alloc.VMName)
+				if errors.Is(markErr, errSessionLost) {
+					writeErr(w, CodeSessionState, "会话已结束，虚拟机已释放")
+				} else {
+					respondError(w, markErr)
+				}
+				return
+			}
+			if launchErr := s.launchAgentOnVM(context.Background(), nodeAgentURL, sess); launchErr != nil {
+				// 拉起失败：会话置 failed、释放虚拟机、节点并发减一，返回 502。
+				s.failCreatingSession(sess.ID, launchErr.Error())
+				logx.Errorf("创建会话 %s 失败：%v", sess.SessionNo, launchErr)
+				writeErr(w, CodeBadGateway, launchErr.Error())
+				return
+			}
 			if markErr := s.markSessionRunning(sess, alloc.VMName); markErr != nil {
 				if errors.Is(markErr, errSessionLost) {
 					writeErr(w, CodeSessionState, "会话已结束，虚拟机已释放")
@@ -377,6 +418,8 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var updated *store.Session
 	var remaining int64
 	var shouldStop bool
+	// forceClose 标记本次心跳是否因欠费需要立即停机（事务提交后再结算）。
+	var forceClose bool
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		var cur store.Session
 		if err := tx.First(&cur, id).Error; err != nil {
@@ -461,21 +504,36 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		cur.LastBitrateKbps = nonNegative(req.BitrateKbps)
 		cur.LastPacketLoss = clampPercent(req.PacketLoss)
 
-		if err := tx.Model(&store.Session{}).Where("id = ?", cur.ID).Updates(map[string]any{
-			"used_seconds":       cur.UsedSeconds,
-			"authorized_minutes": cur.AuthorizedMinutes,
-			"prepaid_cents":      cur.PrepaidCents,
-			"billed_minutes":     cur.BilledMinutes,
-			"billed_cents":       cur.BilledCents,
-			"status":             cur.Status,
-			"last_heartbeat_at":  &now,
-			"last_rtt_ms":        cur.LastRTTMs,
-			"last_fps":           cur.LastFPS,
-			"last_bitrate_kbps":  cur.LastBitrateKbps,
-			"last_packet_loss":   cur.LastPacketLoss,
-			"last_error":         cur.LastError,
-		}).Error; err != nil {
-			return err
+		// 条件更新只允许 running/arrears 回写：若并发 stop/kill 已把会话置终态，
+		// 影响行数为 0 时按库内终态返回，避免心跳把 closed 改回 running。
+		upd := tx.Model(&store.Session{}).
+			Where("id = ? AND status IN ?", cur.ID, []string{store.SessionRunning, store.SessionArrears}).
+			Updates(map[string]any{
+				"used_seconds":       cur.UsedSeconds,
+				"authorized_minutes": cur.AuthorizedMinutes,
+				"prepaid_cents":      cur.PrepaidCents,
+				"billed_minutes":     cur.BilledMinutes,
+				"billed_cents":       cur.BilledCents,
+				"status":             cur.Status,
+				"last_heartbeat_at":  &now,
+				"last_rtt_ms":        cur.LastRTTMs,
+				"last_fps":           cur.LastFPS,
+				"last_bitrate_kbps":  cur.LastBitrateKbps,
+				"last_packet_loss":   cur.LastPacketLoss,
+				"last_error":         cur.LastError,
+			})
+		if upd.Error != nil {
+			return upd.Error
+		}
+		if upd.RowsAffected == 0 {
+			var latest store.Session
+			if err := tx.First(&latest, cur.ID).Error; err != nil {
+				return err
+			}
+			updated = &latest
+			remaining = 0
+			shouldStop = true
+			return nil
 		}
 
 		remaining = window - cur.UsedSeconds
@@ -484,11 +542,28 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		}
 		updated = &cur
 		shouldStop = cur.Status == store.SessionArrears || remaining <= 0
+		if cur.Status == store.SessionArrears {
+			// P1-3：余额不足转入欠费后立即结算关闭，不允许继续占用节点并发与串流资源。
+			forceClose = true
+		}
 		return nil
 	})
 	if err != nil {
 		respondError(w, err)
 		return
+	}
+	// 欠费停机必须在事务提交后调用：SQLite 单连接下嵌套事务会自锁。
+	if forceClose {
+		closed, _, closeErr := s.settleAndClose(id, "余额不足，已强制停机", nil)
+		if closeErr != nil {
+			respondError(w, closeErr)
+			return
+		}
+		if closed != nil {
+			updated = closed
+		}
+		remaining = 0
+		shouldStop = true
 	}
 	view := sessionViewOf(updated)
 	writeOK(w, heartbeatResp{Session: &view, RemainingSeconds: remaining, ShouldStop: shouldStop})
@@ -510,7 +585,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, CodeForbidden, "无权操作他人的会话")
 		return
 	}
-	out, err := s.settleAndClose(id, "用户主动结束")
+	out, _, err := s.settleAndClose(id, "用户主动结束", nil)
 	if err != nil {
 		respondError(w, err)
 		return
@@ -649,10 +724,13 @@ func (s *Server) nextSessionNo(tx *gorm.DB, now time.Time) (string, error) {
 }
 
 // settleAndClose 统一结算并关闭会话：ceil(已用秒/60) 分钟计费、补扣差额、释放节点并发。
-// 已终态会话直接返回，保证 stop / kill / 超时回收重复调用是幂等的。
-func (s *Server) settleAndClose(sessionID int64, reason string) (*store.Session, error) {
+// cutoff 非空时只结算心跳早于该时刻的会话（回收协程专用），避免误杀刚心跳的活跃会话。
+// 结算前先用条件 UPDATE 抢占状态（WHERE status IN ...）：影响行数为 0 说明会话已被
+// stop/kill/回收并发结算，或心跳刚刷新了时间戳，此时直接按库内当前状态返回，
+// 不重复扣费、不重复释放节点并发。返回值 settled 表示本次调用真正完成了结算。
+func (s *Server) settleAndClose(sessionID int64, reason string, cutoff *time.Time) (*store.Session, bool, error) {
 	var out store.Session
-	closedNow := false
+	settled := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var cur store.Session
 		if err := tx.First(&cur, sessionID).Error; err != nil {
@@ -663,6 +741,24 @@ func (s *Server) settleAndClose(sessionID int64, reason string) (*store.Session,
 		}
 		if cur.Terminal() {
 			out = cur
+			return nil
+		}
+
+		// 条件占用：只有仍处于可结算状态、且（回收路径）心跳确实超时的会话才继续。
+		claim := tx.Model(&store.Session{}).
+			Where("id = ? AND status IN ?", cur.ID, []string{store.SessionCreating, store.SessionRunning, store.SessionArrears})
+		if cutoff != nil {
+			claim = claim.Where("COALESCE(last_heartbeat_at, started_at) < ?", *cutoff)
+		}
+		claimed := claim.Update("status", store.SessionClosing)
+		if claimed.Error != nil {
+			return claimed.Error
+		}
+		if claimed.RowsAffected == 0 {
+			// 心跳刚恢复或已被其他路径结算：跳过扣费、状态与并发变更，按当前状态返回。
+			if err := tx.First(&out, sessionID).Error; err != nil {
+				return err
+			}
 			return nil
 		}
 
@@ -695,11 +791,7 @@ func (s *Server) settleAndClose(sessionID int64, reason string) (*store.Session,
 			}
 		}
 
-		// 状态机先置 closing 再置 closed，保证异常中断时回收协程还能识别残留会话。
-		if err := tx.Model(&store.Session{}).Where("id = ?", cur.ID).
-			Update("status", store.SessionClosing).Error; err != nil {
-			return err
-		}
+		// 状态机：上面已用条件更新置为 closing，这里只允许从 closing 落到 closed。
 		updates := map[string]any{
 			"status":         store.SessionClosed,
 			"ended_at":       &now,
@@ -708,8 +800,14 @@ func (s *Server) settleAndClose(sessionID int64, reason string) (*store.Session,
 			"billed_cents":   cur.BilledCents,
 			"last_error":     strings.Join(notes, "；"),
 		}
-		if err := tx.Model(&store.Session{}).Where("id = ?", cur.ID).Updates(updates).Error; err != nil {
-			return err
+		closedRes := tx.Model(&store.Session{}).
+			Where("id = ? AND status = ?", cur.ID, store.SessionClosing).
+			Updates(updates)
+		if closedRes.Error != nil {
+			return closedRes.Error
+		}
+		if closedRes.RowsAffected == 0 {
+			return errors.New("会话结算状态已变化")
 		}
 		if err := tx.Model(&store.Node{}).
 			Where("id = ? AND active_sessions > 0", cur.NodeID).
@@ -723,17 +821,17 @@ func (s *Server) settleAndClose(sessionID int64, reason string) (*store.Session,
 		cur.BilledMinutes = int(target)
 		cur.LastError = strings.Join(notes, "；")
 		out = cur
-		closedNow = true
+		settled = true
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// 结算完成后异步释放节点虚拟机；失败只记日志，不影响关闭结果。
-	if closedNow {
+	if settled {
 		s.releaseVMAsync(out.NodeID, out.VMName)
 	}
-	return &out, nil
+	return &out, settled, nil
 }
 
 // reapIdleSessions 由后台协程调用：结算并关闭超过 90 秒无心跳的活跃会话。
@@ -747,11 +845,17 @@ func (s *Server) reapIdleSessions() {
 		return
 	}
 	for i := range list {
-		if _, err := s.settleAndClose(list[i].ID, "心跳超时自动结算"); err != nil {
+		sess, settled, err := s.settleAndClose(list[i].ID, "心跳超时自动结算", &cutoff)
+		if err != nil {
 			logx.Errorf("会话 %s 自动结算失败: %v", list[i].SessionNo, err)
 			continue
 		}
-		logx.Infof("会话 %s 超过 %s 无心跳，已自动结算", list[i].SessionNo, idleSessionTimeout)
+		if !settled {
+			// 扫描与结算之间心跳恢复：跳过本轮，避免误杀正常会话。
+			logx.Infof("会话 %s 在回收前恢复心跳，跳过自动结算", list[i].SessionNo)
+			continue
+		}
+		logx.Infof("会话 %s 超过 %s 无心跳，已自动结算", sess.SessionNo, idleSessionTimeout)
 	}
 }
 

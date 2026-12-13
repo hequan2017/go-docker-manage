@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -99,6 +100,11 @@ type Config struct {
 	GuestCredentialFile string `json:",optional"`
 	// ResetScriptPath guest 内软重置脚本路径，默认 C:\cg\reset-session.ps1。
 	ResetScriptPath string `json:",optional"`
+	// AgentExe guest 内 cg-agent 可执行文件路径，默认 C:\cg\agent\cg-agent.exe。
+	// 这是 guest 侧路径，不做本机路径规整，避免交叉编译/测试时被转成宿主路径。
+	AgentExe string `json:",optional"`
+	// LaunchTimeoutSeconds 通过 PowerShell Direct 在 guest 内启动 cg-agent 的超时，默认 15 秒。
+	LaunchTimeoutSeconds int `json:",optional"`
 	// ControlURL 控制面地址，例如 http://10.0.0.5:8090；为空则关闭心跳上报。
 	ControlURL string `json:",optional"`
 	// Token 调控制面心跳接口时携带的 Bearer Token，可为空。
@@ -123,7 +129,7 @@ func (c *Config) Normalize() error {
 	if c.Name == "" {
 		c.Name = "cloudgame-node-agent"
 	}
-	c.ListenOn = firstNonEmpty(c.ListenOn, "0.0.0.0:8091")
+	c.ListenOn = firstNonEmpty(c.ListenOn, "127.0.0.1:8091")
 	c.NodeID = firstNonEmpty(c.NodeID, "node-1")
 	c.NodeName = firstNonEmpty(c.NodeName, c.NodeID)
 
@@ -311,8 +317,28 @@ func (c *Config) Normalize() error {
 	}
 	c.Token = strings.TrimSpace(c.Token)
 	c.APIToken = strings.TrimSpace(c.APIToken)
+	// 安全默认：监听非回环地址时必须显式设置 APIToken，避免管理接口裸奔。
+	if c.APIToken == "" && !isLoopbackListen(c.ListenOn) {
+		return fmt.Errorf("ListenOn=%q 不是回环地址，必须设置 APIToken 才能启动", c.ListenOn)
+	}
 
 	c.ResetScriptPath = firstNonEmpty(c.ResetScriptPath, `C:\cg\reset-session.ps1`)
+	c.AgentExe = firstNonEmpty(c.AgentExe, `C:\cg\agent\cg-agent.exe`)
+	if strings.ContainsAny(c.AgentExe, "\r\n\x00") {
+		return fmt.Errorf("配置项 AgentExe 不能包含换行或空字符，当前为 %q", c.AgentExe)
+	}
+	if !strings.HasSuffix(strings.ToLower(c.AgentExe), ".exe") {
+		return fmt.Errorf("配置项 AgentExe 必须是 .exe 路径（guest 内路径），当前为 %q", c.AgentExe)
+	}
+	if !isGuestAbsPath(c.AgentExe) {
+		return fmt.Errorf("配置项 AgentExe 必须是 guest 内绝对路径（例如 C:\\cg\\agent\\cg-agent.exe），当前为 %q", c.AgentExe)
+	}
+	if c.LaunchTimeoutSeconds == 0 {
+		c.LaunchTimeoutSeconds = 15
+	}
+	if c.LaunchTimeoutSeconds < 5 || c.LaunchTimeoutSeconds > 300 {
+		return fmt.Errorf("配置项 LaunchTimeoutSeconds 必须在 5-300 之间，当前为 %d", c.LaunchTimeoutSeconds)
+	}
 	c.GuestUser = strings.TrimSpace(c.GuestUser)
 	if c.GuestCredentialFile != "" {
 		c.GuestCredentialFile, err = normalizeAbsPath("GuestCredentialFile", c.GuestCredentialFile, "")
@@ -393,4 +419,33 @@ func validID(id string) bool {
 		}
 	}
 	return true
+}
+
+// isGuestAbsPath 判断 guest 内路径是否为绝对路径（盘符或 UNC）。
+// 这里不能用 filepath.IsAbs：它是宿主平台语义，交叉编译/测试时会把 C:\ 当成相对路径。
+func isGuestAbsPath(p string) bool {
+	if strings.HasPrefix(p, `\\`) {
+		return true
+	}
+	if len(p) < 3 || p[1] != ':' {
+		return false
+	}
+	drive := p[0]
+	if !(drive >= 'a' && drive <= 'z') && !(drive >= 'A' && drive <= 'Z') {
+		return false
+	}
+	return p[2] == '\\' || p[2] == '/'
+}
+
+// isLoopbackListen 判断监听地址是否只绑定本机回环，用于决定是否允许空 APIToken。
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

@@ -13,6 +13,7 @@
 
 #include "capture/frame_queue.h"
 #include "util/com_ptr.h"
+#include "util/d3d11_context_lock.h"
 #include "util/log.h"
 #include "util/win_util.h"
 
@@ -32,7 +33,7 @@ std::set<const void*>& Nv12Registry() {
 // 回读用的 staging 纹理缓存：同一设备/尺寸下复用，避免每帧新建纹理
 struct StagingCache {
   std::mutex mutex;
-  ID3D11Texture2D* device_texture = nullptr;  // 仅用于比较设备
+  ID3D11Device* device = nullptr;  // 仅用于比较设备（staging 存活期间设备对象一定存活）
   int width = 0;
   int height = 0;
   ComPtr<ID3D11Texture2D> staging;
@@ -146,8 +147,11 @@ bool D3D11VideoFrameBuffer::ReadbackNv12(std::vector<uint8_t>* out, std::string*
 
   StagingCache& cache = GetStagingCache();
   std::lock_guard<std::mutex> lock(cache.mutex);
-  if (!cache.staging || cache.width != width_ || cache.height != height_) {
+  // staging 纹理与设备绑定：换设备（例如采集重建）后必须重建，否则 CopyResource 会跨设备失败。
+  const bool device_changed = cache.device != device.Get();
+  if (!cache.staging || device_changed || cache.width != width_ || cache.height != height_) {
     {
+      cache.staging.Reset();
       D3D11_TEXTURE2D_DESC staging_desc{};
       staging_desc.Width = static_cast<UINT>(width_);
       staging_desc.Height = static_cast<UINT>(height_);
@@ -165,29 +169,37 @@ bool D3D11VideoFrameBuffer::ReadbackNv12(std::vector<uint8_t>* out, std::string*
       }
       cache.width = width_;
       cache.height = height_;
+      cache.device = device.Get();
     }
   }
 
-  context->CopyResource(cache.staging.Get(), texture);
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  const HRESULT hr = context->Map(cache.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-  if (FAILED(hr) || !mapped.pData) {
-    *err = "映射 NV12 staging 纹理失败: " + win::HResultToString(hr);
-    return false;
-  }
+  HRESULT hr = E_FAIL;
+  {
+    // 立即上下文与采集线程的 VideoProcessorBlt 共享：CopyResource/Map/Unmap 必须整体持锁，
+    // 否则 Blt 可能插在 CopyResource 与 Map 之间改写源纹理，或与提交并发导致设备挂起（P0-3）。
+    std::lock_guard<std::mutex> context_lock(D3d11ImmediateContextMutex());
+    context->CopyResource(cache.staging.Get(), texture);
+    hr = context->Map(cache.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+      *err = "映射 NV12 staging 纹理失败: " + win::HResultToString(hr);
+      return false;
+    }
 
-  const size_t y_size = static_cast<size_t>(width_) * height_;
-  out->resize(y_size * 3 / 2);
-  const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
-  for (int y = 0; y < height_; ++y) {
-    std::memcpy(out->data() + static_cast<size_t>(y) * width_, base + static_cast<size_t>(y) * mapped.RowPitch, width_);
+    const size_t y_size = static_cast<size_t>(width_) * height_;
+    out->resize(y_size * 3 / 2);
+    const uint8_t* base = static_cast<const uint8_t*>(mapped.pData);
+    for (int y = 0; y < height_; ++y) {
+      std::memcpy(out->data() + static_cast<size_t>(y) * width_, base + static_cast<size_t>(y) * mapped.RowPitch,
+                  width_);
+    }
+    const uint8_t* uv_src = base + static_cast<size_t>(mapped.RowPitch) * height_;
+    for (int y = 0; y < height_ / 2; ++y) {
+      std::memcpy(out->data() + y_size + static_cast<size_t>(y) * width_,
+                  uv_src + static_cast<size_t>(y) * mapped.RowPitch, width_);
+    }
+    context->Unmap(cache.staging.Get(), 0);
   }
-  const uint8_t* uv_src = base + static_cast<size_t>(mapped.RowPitch) * height_;
-  for (int y = 0; y < height_ / 2; ++y) {
-    std::memcpy(out->data() + y_size + static_cast<size_t>(y) * width_, uv_src + static_cast<size_t>(y) * mapped.RowPitch,
-                width_);
-  }
-  context->Unmap(cache.staging.Get(), 0);
   return true;
 }
 

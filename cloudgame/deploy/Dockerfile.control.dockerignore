@@ -1,0 +1,48 @@
+# Dockerfile.control 专用忽略清单（构建上下文 = 仓库根目录）。
+#
+# 为什么要单独一份：仓库根 .dockerignore 没有排除 admin-web/node_modules（130MB+）、
+# client-mac/.build（280MB+）等本地产物，直接构建会把几百 MB 送进 buildkit 上下文。
+# 注意：Dockerfile 专用 .dockerignore 依赖 BuildKit（Docker 23+ 默认开启，Compose v2 默认使用）；
+# 老版本会忽略本文件，只是上下文变大，不影响构建结果。
+#
+# 控制面构建只需要：go.mod / go.sum / pkg / cloudgame/control /
+# cloudgame/web-player（打进运行镜像）/ cloudgame/deploy/control.container.yaml。
+
+# 版本库与本地工具
+.git
+.github
+.tools
+bin
+
+# 二进制与本地运行数据
+e2e
+data
+**/data
+**/*.db
+**/*.db-*
+**/*.log
+
+# 前端依赖与产物（控制面不需要）
+**/node_modules
+**/dist
+web
+app
+
+# 其他组件：Windows agent/播放端/客户端、node-agent、C++ 与文档
+mock-dockerd
+cloudgame/agent
+cloudgame/admin-web
+cloudgame/client-mac
+cloudgame/client-win
+cloudgame/guest
+cloudgame/host-windows
+cloudgame/node-agent
+cloudgame/player
+cloudgame/protocol
+cloudgame/tools
+cloudgame/vm-pool
+cloudgame/docs
+cloudgame/CMakeLists.txt
+cloudgame/Makefile
+cloudgame/README.md
+docs

@@ -1,0 +1,40 @@
+# 云游戏信令服务「容器专用」配置（镜像内路径：/app/etc/signaling.yaml）。
+#
+# 与 app/signaling/etc/signaling.yaml 的区别：
+#   1. 密钥改为容器部署用的占位值（仍需在生产替换）；
+#   2. AllowedOrigins 保持空（允许全部），适配用 IP/域名访问播放页；
+#   3. 明确与控制面的 Stream.Secret、ControlKey 对齐关系。
+#
+# 重要：signaling 只读 YAML，不支持环境变量覆盖。
+# 习惯上对应的环境变量名是 SIGNALING_AUTH_SECRET / SIGNALING_CONTROL_KEY，
+# 但当前版本不会读取，改密钥要改本文件后重新构建镜像。
+
+Name: signaling
+ListenOn: 0.0.0.0:8443
+
+Auth:
+  # 令牌 HMAC 密钥：必须与 control.container.yaml 的 Stream.Secret 完全一致。
+  # agent/player 不持有该密钥，只持有控制面签发后的令牌。生产替换：openssl rand -hex 32
+  Secret: "dev-stream-secret"
+  # 调用 /api/token、/api/ice 的控制面密钥（请求头 X-Control-Key）。
+  # 控制面自己用共享密钥签令牌，不调用这两个接口；这里主要给联调 curl 用，生产替换。
+  ControlKey: "dev-control-key"
+  # 默认令牌有效期（秒）；请求体 ttlSeconds 可覆盖，服务端上限 24 小时
+  TokenTTLSeconds: 600
+
+# 浏览器来源白名单：空 = 允许全部。
+# 播放页由 control 托管在 :8090，后台在 :8181，用 IP/域名访问时 Origin 各不相同，
+# 容器默认放开以免误伤；生产收敛时填入实际来源，例如：
+#   - "https://console.example.com"   # 管理后台（8181 反代后的域名）
+#   - "https://play.example.com"      # 播放页（8090 反代后的域名）
+# 非空时同时约束 HTTP CORS 与 WebSocket 的 Origin 校验。
+AllowedOrigins: []
+
+IceServers:
+  # 下发给 agent/player 的 STUN；生产自建 TURN 时替换 urls 并补 username/credential。
+  - urls:
+      - "stun:stun.l.google.com:19302"
+
+Log:
+  # 输出到 stdout，docker logs 直接看
+  Mode: console

@@ -42,6 +42,7 @@ func main() {
 	logx.Infof("启动 %s：nodeId=%s nodeName=%s listen=%s", c.Name, c.NodeID, c.NodeName, c.ListenOn)
 	logx.Infof("数据目录：VMRoot=%s ImagesRoot=%s SessionsRoot=%s PoolState=%s", c.VMRoot, c.ImagesRoot, c.SessionsRoot, c.PoolStatePath)
 	logx.Infof("默认池：image=%s game=%s prewarm=%d maxVMs=%d GPU-P=%v", c.ImageID, c.GameID, *c.PrewarmCount, c.MaxVMs, *c.EnableGpuPartition)
+	logx.Infof("guest agent：AgentExe=%s launchTimeout=%ds", c.AgentExe, c.LaunchTimeoutSeconds)
 
 	guestUser, guestPassword, err := c.GuestCredential()
 	if err != nil {
@@ -122,7 +123,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              c.ListenOn,
-		Handler:           api.New(c, p, time.Duration(c.CommandTimeoutSeconds)*time.Second).Handler(),
+		Handler:           api.New(c, p, time.Duration(c.CommandTimeoutSeconds)*time.Second, api.WithAgentLauncher(backend)).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       90 * time.Second,

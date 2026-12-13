@@ -1,0 +1,46 @@
+# Dockerfile.admin 专用忽略清单（构建上下文 = 仓库根目录）。
+#
+# 只需要 cloudgame/admin-web 的源码与依赖清单（node_modules 在镜像内 npm ci 重新安装），
+# 以及 cloudgame/deploy/nginx.conf。其余目录一律不进上下文。
+#
+# 说明：Dockerfile 专用 .dockerignore 依赖 BuildKit（Docker 23+ 默认开启）；
+# 老版本会忽略本文件，上下文变大但构建结果不变。
+
+.git
+.github
+.tools
+bin
+
+e2e
+data
+**/data
+**/*.db
+**/*.db-*
+**/*.log
+
+# 本地 node_modules 与旧 dist：镜像内会重新 npm ci + npm run build
+**/node_modules
+cloudgame/admin-web/dist
+web
+
+# Go 服务端源码与其余组件
+pkg
+app
+docs
+mock-dockerd
+cloudgame/control
+cloudgame/node-agent
+cloudgame/tools
+cloudgame/agent
+cloudgame/client-mac
+cloudgame/client-win
+cloudgame/guest
+cloudgame/host-windows
+cloudgame/player
+cloudgame/protocol
+cloudgame/vm-pool
+cloudgame/web-player
+cloudgame/docs
+cloudgame/CMakeLists.txt
+cloudgame/Makefile
+cloudgame/README.md

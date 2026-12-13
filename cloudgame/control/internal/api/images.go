@@ -185,6 +185,10 @@ func (s *Server) handleAdminCreateImage(w http.ResponseWriter, r *http.Request) 
 	if p.ParentID != nil {
 		parentID = *p.ParentID
 	}
+	if kind == store.ImageGame && parentID <= 0 {
+		writeErr(w, CodeBadRequest, "game 镜像必须指定 system 父镜像（parentId）")
+		return
+	}
 	if err := s.checkImageParent(kind, parentID, 0); err != nil {
 		respondError(w, err)
 		return
@@ -293,6 +297,11 @@ func (s *Server) handleAdminUpdateImage(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := validImageSize(updated.SizeGb); err != nil {
 		respondError(w, err)
+		return
+	}
+	// 只有显式改 kind/parentId 时才强制 game 必须挂父盘，避免历史无父盘镜像无法编辑备注。
+	if (p.Kind != nil || p.ParentID != nil) && updated.Kind == store.ImageGame && updated.ParentID <= 0 {
+		writeErr(w, CodeBadRequest, "game 镜像必须指定 system 父镜像（parentId）")
 		return
 	}
 	if err := s.checkImageParent(updated.Kind, updated.ParentID, updated.ID); err != nil {

@@ -116,6 +116,7 @@ void App::RequestQuit(const std::string& reason) {
     quit_ = true;
     quit_reason_ = reason;
   }
+  quit_requested_.store(true);
   stop_.store(true);
   input_.ReleaseAll();
   frame_queue_.Clear();
@@ -141,6 +142,7 @@ int App::Run() {
         last_hint_ms = now;
         CG_LOG_INFO("等待播放端（尚未收到 peer-joined / client-ready）…");
       }
+      CheckHandshakeTimeouts(now);
     }
     reason = quit_reason_;
   }
@@ -191,8 +193,8 @@ void App::OnWsText(const std::string& text) {
   } else if (type == kMsgPeerJoined) {
     HandlePeerJoined(message);
   } else if (type == kMsgPeerLeft) {
-    CG_LOG_WARN("对端离开: role=%s", message.GetString("role").c_str());
-    input_.ReleaseAll();
+    CG_LOG_WARN("对端离开: role=%s（释放输入、停止媒体、等待重新加入）", message.GetString("role").c_str());
+    HandlePeerLeft();
   } else if (type == kMsgClientReady) {
     HandleClientReady(message);
   } else if (type == kMsgRequestKeyframe) {
@@ -219,6 +221,8 @@ void App::OnWsText(const std::string& text) {
       if (!err.empty()) {
         CG_LOG_WARN("处理 answer 失败: %s", err.c_str());
       } else {
+        remote_answer_seen_.store(true);
+        offer_wait_since_ms_.store(0);
         CG_LOG_INFO("已设置远端 answer");
       }
     }
@@ -277,19 +281,18 @@ void App::HandleReady(const json::Value& message) {
   CG_LOG_INFO("ready 下发 ICE 服务器 %zu 组", servers.size());
 
   StartTransport(servers);
+  // 信令只做房间内转发、不缓存消息：player 后入房时收不到这条 stream-info，
+  // HandlePeerJoined 会在对端加入时补发（P0-1）。
   SendStreamInfo();
 
-  // player 可能比 agent 先进房：此时收不到 peer-joined，需要按 peerCount 直接开始协商
+  // player 可能比 agent 先进房：此时收不到 peer-joined，需要按 peerCount 直接开始协商/等待 client-ready
   const int64_t peer_count = message.GetInt("peerCount", 0);
-  if (peer_count >= 2 && config_.transport == TransportMode::kWebRtc && transport_) {
-    CG_LOG_INFO("ready 时房间已有对端（peerCount=%lld），直接发起协商并启动媒体",
-                static_cast<long long>(peer_count));
-    transport_->OnPeerJoined();
-    StartMedia();
-  } else if (peer_count >= 2) {
-    CG_LOG_INFO("ready 时房间已有对端（peerCount=%lld），UDP 模式仍需等 client-ready 获取端口",
-                static_cast<long long>(peer_count));
-  }
+  const bool peer_present = peer_joined_pending_ || peer_count >= 2;
+  peer_joined_pending_ = false;
+  if (!peer_present) return;
+  CG_LOG_INFO("ready 时对端已在房间（peerCount=%lld，transport=%s），主动进入会话",
+              static_cast<long long>(peer_count), TransportModeName(config_.transport));
+  OnPeerAvailable("ready", false);
 }
 
 void App::StartTransport(const std::vector<IceServerConfig>& ice_servers) {
@@ -305,6 +308,13 @@ void App::StartTransport(const std::vector<IceServerConfig>& ice_servers) {
 
   TransportCallbacks callbacks;
   callbacks.on_local_offer = [this](const std::string& sdp) {
+    // 每次真正发出 offer（首连或 ICE 重建后）都重置等待标记，超时告警以实际发出的 offer 为准。
+    // peer-left 之后旧 PC 的迟到回调不应再武装告警。
+    if (peer_session_active_.load()) {
+      remote_answer_seen_.store(false);
+      offer_wait_since_ms_.store(win::NowMs());
+      last_handshake_warn_ms_.store(0);
+    }
     json::Writer writer;
     writer.BeginObject().Key("type").Str(kMsgOffer).Key("sdp").Str(sdp).EndObject();
     if (!writer.ok()) {
@@ -391,32 +401,118 @@ void App::HandleClientReady(const json::Value& message) {
   peer_port_ = (port > 0 && port <= 65535) ? static_cast<uint16_t>(port) : 0;
   peer_address_ready_ = !peer_host_.empty() && peer_port_ != 0;
 
-  if (config_.transport == TransportMode::kUdp) {
-    if (!peer_address_ready_) {
-      CG_LOG_ERROR("client-ready 缺少有效的 host/port，UDP 无法发送媒体");
-      return;
-    }
-    std::string error;
-    if (!transport_ || !transport_->SetPeerAddress(peer_host_, peer_port_, &error)) {
-      CG_LOG_ERROR("设置播放端 UDP 地址失败: %s", error.c_str());
-      return;
-    }
-    StartMedia();
-  } else {
-    if (transport_) transport_->OnPeerJoined();
-    StartMedia();
+  if (config_.transport != TransportMode::kUdp) {
+    // WebRTC 模式下 player 正常不会发 client-ready；按“对端已就绪”幂等处理即可。
+    OnPeerAvailable("client-ready", false);
+    return;
   }
+  if (!peer_address_ready_) {
+    CG_LOG_ERROR("client-ready 缺少有效的 host/port，UDP 无法发送媒体");
+    return;
+  }
+  if (!transport_started_.load()) {
+    CG_LOG_WARN("client-ready 早于 ready（传输尚未创建），已记录地址，ready 后自动启动媒体");
+    return;
+  }
+  OnPeerAvailable("client-ready", false);
 }
 
 void App::HandlePeerJoined(const json::Value& message) {
   CG_LOG_INFO("对端加入: role=%s", message.GetString("role").c_str());
+  if (!transport_started_.load()) {
+    // ready（含 ICE 配置）还没到：记下来，ready 处理后补发 stream-info 并发起协商。
+    peer_joined_pending_ = true;
+    CG_LOG_WARN("对端已加入，但传输尚未就绪（等待 ready 消息里的 ICE 配置）；ready 后补做");
+    return;
+  }
+  OnPeerAvailable("peer-joined", true);
+}
+
+void App::HandlePeerLeft() {
+  peer_session_active_.store(false);
+  input_.ReleaseAll();
+  udp_wait_since_ms_.store(0);
+  offer_wait_since_ms_.store(0);
+  remote_answer_seen_.store(false);
+  last_handshake_warn_ms_.store(0);
+
+  // 先停媒体线程（采集/发送/音频），再关闭传输层 PeerConnection，避免 PushAudio/PushFrame
+  // 与重建/关闭并发访问轨道和视频源。
+  StopMedia();
+
   if (config_.transport == TransportMode::kWebRtc) {
-    if (!transport_started_.load()) {
-      CG_LOG_WARN("对端已加入，但传输尚未就绪（等待 ready 消息里的 ICE 配置）");
-      return;
-    }
-    transport_->OnPeerJoined();
+    // 关闭当前 PeerConnection 并复位 offer_created，等待下一次 peer-joined 重新协商；
+    // 工厂/线程保留，避免每次断线都重建 WebRTC 线程（P0-2）。
+    if (transport_) transport_->OnPeerLeft();
+  } else {
+    peer_host_.clear();
+    peer_port_ = 0;
+    peer_address_ready_ = false;
+  }
+}
+
+void App::OnPeerAvailable(const std::string& trigger, bool resend_stream_info) {
+  CG_LOG_INFO("进入会话（触发: %s，transport=%s）", trigger.c_str(), TransportModeName(config_.transport));
+  // 从“无对端”进入会话时清掉上一轮的等待标记；重复的 peer-joined 不打断进行中的协商。
+  if (!peer_session_active_.exchange(true)) {
+    remote_answer_seen_.store(false);
+    offer_wait_since_ms_.store(0);
+    last_handshake_warn_ms_.store(0);
+  }
+  if (resend_stream_info) SendStreamInfo();
+
+  if (config_.transport == TransportMode::kWebRtc) {
+    if (transport_) transport_->OnPeerJoined();
+    // 等待起点由 on_local_offer 设置（transport 若已有进行中的 offer 则不会重复发）。
+    // Run 循环据 offer_wait_since_ms_ 在 10s 后告警，避免静默互等。
     StartMedia();
+    return;
+  }
+
+  // UDP：player 收到 stream-info 后才发 client-ready 告知端口；这里记录等待起点。
+  udp_wait_since_ms_.store(win::NowMs());
+  last_handshake_warn_ms_.store(0);
+  if (!peer_address_ready_) {
+    CG_LOG_INFO("UDP 模式等待 player 的 client-ready（UDP 端口）");
+    return;
+  }
+  if (!transport_) return;
+  std::string error;
+  if (!transport_->SetPeerAddress(peer_host_, peer_port_, &error)) {
+    CG_LOG_ERROR("设置播放端 UDP 地址失败: %s", error.c_str());
+    return;
+  }
+  udp_wait_since_ms_.store(0);
+  StartMedia();
+}
+
+void App::CheckHandshakeTimeouts(int64_t now_ms) {
+  if (quit_requested_.load()) return;
+  if (!peer_session_active_.load()) return;
+
+  const bool webrtc = config_.transport == TransportMode::kWebRtc;
+  int64_t since_ms = 0;
+  if (webrtc) {
+    if (remote_answer_seen_.load()) return;
+    since_ms = offer_wait_since_ms_.load();
+  } else {
+    if (media_started_.load()) return;
+    since_ms = udp_wait_since_ms_.load();
+  }
+  if (since_ms <= 0 || now_ms - since_ms < 10000) return;
+
+  const int64_t last_warn = last_handshake_warn_ms_.load();
+  if (last_warn != 0 && now_ms - last_warn < 10000) return;
+  last_handshake_warn_ms_.store(now_ms);
+
+  const long long waited_s = static_cast<long long>((now_ms - since_ms) / 1000);
+  if (webrtc) {
+    CG_LOG_WARN("已发送 offer，%lld 秒仍未收到 answer：player 可能未入房/未启用 WebRTC，或信令未转发（不静默等待）",
+                waited_s);
+  } else {
+    CG_LOG_WARN(
+        "已发送 stream-info，%lld 秒仍未收到 client-ready：player 可能没收到 stream-info，或 UDP 端口被拦截（不静默等待）",
+        waited_s);
   }
 }
 
@@ -444,7 +540,14 @@ void App::HandlePong(const json::Value& message) {
 
 void App::StartMedia() {
   std::lock_guard<std::mutex> lock(media_mutex_);
-  if (!transport_started_.load() || stop_.load()) return;
+  if (!transport_started_.load() || quit_requested_.load()) return;
+  // peer-left 之后重新入房需要再次启动：StopMedia 会把 stop_ 置 true，这里复位。
+  // 退出语义由 quit_requested_ 判定，避免 RequestQuit 与 StartMedia 竞争时把 stop_ 又翻回 false。
+  stop_.store(false);
+  if (quit_requested_.load()) {
+    stop_.store(true);
+    return;
+  }
   if (media_started_.exchange(true)) return;
 
   capture_thread_ = std::thread(&App::CaptureLoop, this);
@@ -471,6 +574,11 @@ void App::CaptureLoop() {
   const bool com_ok = SUCCEEDED(com_result);
 
   const bool use_gpu = config_.zero_copy && config_.transport == TransportMode::kWebRtc;
+  if (use_gpu) {
+    CG_LOG_WARN(
+        "启用零拷贝（实验特性）：采集 Blt 与回读已用同一把 D3D11 立即上下文锁串行化，但编码积压时环形纹理仍可能被覆盖；"
+        "联调请优先 --no-zero-copy");
+  }
   std::string error;
   if (!capture_.Init(config_.width, config_.height, config_.fps, use_gpu, &error)) {
     CG_LOG_ERROR("采集初始化失败: %s", error.c_str());

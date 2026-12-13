@@ -12,6 +12,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/hequan2017/go-docker-manage/cloudgame/control/internal/store"
+	"github.com/zeromicro/go-zero/core/logx"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
@@ -183,6 +184,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		respondError(w, err)
 		return
 	}
+	// 注册赠送保留但必须留痕：生产环境这是“无支付入账”，应与演示充值一起评估关闭。
+	logx.Infof("[演示赠送] 用户 %s 注册赠送 %s，请确认该环境允许无支付入账", user.Username, yuan(registerBonusCents))
 
 	token, exp, err := s.issueJWT(&user)
 	if err != nil {

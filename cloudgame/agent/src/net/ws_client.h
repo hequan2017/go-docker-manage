@@ -59,6 +59,8 @@ class WsClient {
   bool SendAll(const uint8_t* data, size_t len);
   bool SendFrame(uint8_t opcode, const uint8_t* data, size_t len);
   void SetLastError(const std::string& error);
+  // 记录不可恢复的关闭原因（信令关闭码 4001/4004 或握手 HTTP 401/403），命中后停止自动重连。
+  void MarkFatal(int code, const std::string& reason);
   void MarkClosed();
 
   std::string url_;
@@ -68,6 +70,7 @@ class WsClient {
   std::atomic<bool> running_{false};
   std::atomic<bool> connected_{false};
   std::atomic<uintptr_t> sock_{kInvalidSock};
+  std::atomic<int> fatal_code_{0};  // 非 0 表示不可恢复，网络线程据此停止重连
   std::string pending_;  // 握手响应里多读到的字节，交给收帧循环消费（仅网络线程访问）
   std::mutex send_mutex_;
   mutable std::mutex state_mutex_;

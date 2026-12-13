@@ -105,6 +105,7 @@ set(CG_AGENT_SOURCES
   src/util/log.cpp
   src/util/mini_json.cpp
   src/util/win_util.cpp
+  src/util/d3d11_context_lock.cpp
   src/net/ws_client.cpp
   src/net/udp_sender.cpp
   src/capture/frame_queue.cpp

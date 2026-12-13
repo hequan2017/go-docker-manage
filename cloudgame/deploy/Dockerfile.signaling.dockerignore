@@ -1,0 +1,45 @@
+# Dockerfile.signaling 专用忽略清单（构建上下文 = 仓库根目录）。
+#
+# signaling 构建只需要：go.mod / go.sum / pkg / app/signaling /
+# cloudgame/deploy/signaling.container.yaml（后者在运行时 COPY 进镜像）。
+#
+# 说明：Dockerfile 专用 .dockerignore 依赖 BuildKit（Docker 23+ 默认开启）；
+# 老版本会忽略本文件，上下文变大但构建结果不变。
+
+.git
+.github
+.tools
+bin
+
+e2e
+data
+**/data
+**/*.db
+**/*.db-*
+**/*.log
+
+# 前端依赖与产物
+**/node_modules
+**/dist
+web
+
+# 其他 Go 服务与云游戏组件（signaling 只依赖 pkg/streamtoken）
+mock-dockerd
+cloudgame/control
+cloudgame/node-agent
+cloudgame/tools
+cloudgame/agent
+cloudgame/admin-web
+cloudgame/client-mac
+cloudgame/client-win
+cloudgame/guest
+cloudgame/host-windows
+cloudgame/player
+cloudgame/protocol
+cloudgame/vm-pool
+cloudgame/web-player
+cloudgame/docs
+cloudgame/CMakeLists.txt
+cloudgame/Makefile
+cloudgame/README.md
+docs

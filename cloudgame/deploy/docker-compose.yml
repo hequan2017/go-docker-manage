@@ -1,0 +1,112 @@
+# 云游戏控制面容器编排：control（:8090）/ signaling（:8443）/ admin-web（:8181）。
+#
+# 范围说明：这里只容器化“控制面”（账号/游戏/会话/计费/管理 API、信令、运营后台）。
+# Windows 实例 agent、Windows/macOS 登录端、播放端都依赖宿主机 GPU、NVENC、桌面与输入注入，
+# 必须跑在 Windows 节点或用户自己的电脑上，不在本编排内，详见 README.md。
+#
+# 构建上下文固定为仓库根目录（context: ../..），因为整个仓库只有一个根 go.mod；
+# 三个 Dockerfile 都放在本目录下，配套的 *.dockerignore 只对对应 Dockerfile 生效。
+#
+# 校验语法（不需要 Docker daemon 在跑）：
+#   docker compose -f cloudgame/deploy/docker-compose.yml config
+# 启动：
+#   docker compose -f cloudgame/deploy/docker-compose.yml up -d --build
+# 停止（保留数据库卷）：
+#   docker compose -f cloudgame/deploy/docker-compose.yml down
+# 停止并清库（会重新种子 admin/demo）：
+#   docker compose -f cloudgame/deploy/docker-compose.yml down -v
+
+name: cloudgame
+
+services:
+  # 控制面：HTTP API + 托管 Web 播放器 /player/ + SQLite 持久化。
+  # 单副本即可；SQLite 是单机库，不要水平扩容。
+  control:
+    build:
+      context: ../..
+      dockerfile: cloudgame/deploy/Dockerfile.control
+      args:
+        # 国内网络构建慢时可覆盖：GOPROXY=https://goproxy.cn,direct
+        GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}"
+    image: cloudgame/control:latest
+    container_name: cloudgame-control
+    restart: unless-stopped
+    volumes:
+      # 容器内数据库路径在 control.container.yaml 里写死为 /data/control.db
+      - control-data:/data
+    ports:
+      - "8090:8090"
+    networks:
+      - cloudgame
+    healthcheck:
+      # /api/health 会顺带做一次 SQLite 查询，比只探端口更能反映真实可用性
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8090/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # Go 进程收到 SIGTERM 后最多用 10 秒优雅关闭 HTTP，这里留 15 秒再 SIGKILL
+    stop_grace_period: 15s
+
+  # 信令服务：WebSocket 房间撮合 + SDP/ICE 中继 + 开发令牌签发。
+  # 房间状态在内存里，只支持单副本；重启会断开所有在线会话。
+  signaling:
+    build:
+      context: ../..
+      dockerfile: cloudgame/deploy/Dockerfile.signaling
+      args:
+        GOPROXY: "${GOPROXY:-https://goproxy.cn,direct}"
+    image: cloudgame/signaling:latest
+    container_name: cloudgame-signaling
+    restart: unless-stopped
+    ports:
+      # WebSocket（/ws）与 /healthz、/api/token、/api/ice 共用 8443
+      - "8443:8443"
+    networks:
+      - cloudgame
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:8443/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # 管理后台：nginx 托管 Vue3 构建产物，/api/ 反代到 control:8090。
+  # 浏览器只访问 8181，同源请求，所以后台本身不依赖 control 的 CORS。
+  admin-web:
+    build:
+      context: ../..
+      dockerfile: cloudgame/deploy/Dockerfile.admin
+      args:
+        # 内网可换 npmmirror：NPM_REGISTRY=https://registry.npmmirror.com
+        NPM_REGISTRY: "${NPM_REGISTRY:-https://registry.npmjs.org}"
+    image: cloudgame/admin-web:latest
+    container_name: cloudgame-admin-web
+    restart: unless-stopped
+    depends_on:
+      control:
+        # 控制面健康后再起后台，避免首次打开页面就报“网络连接失败”
+        condition: service_healthy
+    ports:
+      - "8181:8181"
+    networks:
+      - cloudgame
+    healthcheck:
+      # nginx:alpine 自带 busybox wget，不用额外装 curl
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8181/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  # 独立桥接网络：不和仓库根目录 deploy/ 那套微服务的默认网络混在一起。
+  # 容器间用服务名互访（admin-web -> http://control:8090）。
+  cloudgame:
+    name: cloudgame-net
+    driver: bridge
+
+volumes:
+  # 控制面 SQLite 与运行时数据。显式命名，避免换目录后项目名前缀变化找不到旧数据。
+  control-data:
+    name: cloudgame-control-data

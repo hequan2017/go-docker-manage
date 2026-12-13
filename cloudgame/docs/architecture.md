@@ -40,7 +40,8 @@ flowchart LR
 
 | 组件 | 技术 | 端口 | 职责 |
 |---|---|---|---|
-| control | Go + SQLite | 8090 | 账号、游戏库、节点、会话、计费、管理 API、托管 web-player |
+| control | Go + SQLite | 8090 | 账号、游戏库、节点、会话、计费、镜像/部署任务、管理 API、托管 web-player |
+| node-agent | Go（Windows） | 8091 | VM 池、差分盘、软/硬重置、镜像/任务执行（规划） |
 | signaling | Go + WebSocket | 8443 | 房间、令牌校验、SDP/ICE 中继、心跳 |
 | 实例 agent | C++17 / Windows | UDP 随机 | 采集、NVENC、WASAPI、输入注入、WebRTC 推流 |
 | Windows 播放端 | C++17 / D3D11 | — | 登录端拉起，收流解码渲染 |
@@ -52,7 +53,7 @@ flowchart LR
 ## 会话建立流程
 
 1. 客户端登录 control，拿 JWT，拉游戏列表。
-2. 客户端 `POST /api/sessions`：control 选节点、算价、校验余额、建会话、
+2. 客户端 `POST /api/sessions`：control 选节点、算价、校验余额、建会话（启用 NodeAgent 时向 node-agent 申请预热 VM）、
    用共享密钥签发 agent/player 两枚令牌，返回 `wsUrl + playerToken`。
 3. 节点侧 agent 用 agent 令牌连 signaling（当前由管理员在后台取启动命令手动拉起，
    下一步由节点服务自动拉起）。
@@ -75,7 +76,7 @@ go run ./cloudgame/control -f cloudgame/control/etc/control.yaml
 cd app/signaling && go run . -f etc/signaling.yaml
 # 3. 管理后台
 cd cloudgame/admin-web && npm install && npm run dev
-# 4. Windows 节点：登录端/播放器/agent（见各自 README）
+# 4. Windows 节点：node-agent（:8091）+ 登录端/播放器/agent（见各自 README）
 ```
 
 ## 与 6 步计划的对应

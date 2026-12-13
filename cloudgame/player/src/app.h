@@ -90,6 +90,16 @@ class App {
   void HandleIceMessage(const json::Value& message);
 
   bool StartUdpMedia(const StreamInfo& info);
+  // 收到 stream-info：接收端已预绑定则复用（不换端口），否则新绑；随后发起 client-ready 握手。
+  void ApplyStreamInfoMedia(const StreamInfo& info);
+  // client-ready 握手：立即发一次，之后每 2s 重试，直到收到媒体或超时（UDP 回退链路）。
+  void BeginClientReadyHandshake();
+  void SendClientReady(int attempt);
+  void MarkClientReadySatisfied(const char* source);
+  void RearmClientReady(const char* reason);
+  void StopPeriodicTimers();
+  // 只停 UDP 回退链路（接收端/音频/握手状态），不影响 WebRTC；仅主线程调用。
+  void StopUdpMedia();
   void StopMedia();
   void PublishDecodedFrame(DecodedFrame&& frame);
 
@@ -119,6 +129,8 @@ class App {
 #if CG_ENABLE_WEBRTC
   // 调用前必须持有 webrtc_mutex_。
   void StartWebRtcLocked();
+  // 重建预算：本代（一次 ready 入房）最多重建 3 次 PeerConnection，ICE 连通后恢复。
+  bool ConsumeWebRtcRebuildBudget();
 #endif
 
   HINSTANCE instance_ = nullptr;
@@ -149,6 +161,14 @@ class App {
   std::mutex ice_mutex_;
   std::vector<IceServerConfig> ice_servers_;
 
+#if CG_ENABLE_WEBRTC
+  // 重建预算/待清理标记。放在 webrtc_mutex_ 之外，便于 WebRTC 回调线程只做原子写。
+  std::atomic<int> webrtc_rebuild_budget_{3};
+  std::atomic<bool> webrtc_reset_pending_{false};  // peer-left / ICE failed 请求清理，由主线程执行
+  std::atomic<bool> webrtc_negotiated_{false};     // 本代是否已协商过（决定新 offer 是否必须重建）
+  std::atomic<uint64_t> webrtc_generation_{0};     // 接收端代际，用于丢弃旧实例的迟到回调
+#endif
+
   std::thread decode_thread_;
   std::atomic<bool> decode_running_{false};
 
@@ -170,10 +190,20 @@ class App {
   bool media_reset_pending_ = false;
   std::string local_ip_;
   uint16_t local_udp_port_ = 0;
+  // UDP 回退握手状态（全部由 stream_mutex_ 保护）。
+#if !CG_ENABLE_WEBRTC
+  bool udp_bind_pending_ = false;        // ready 后先绑定接收端，等 stream-info 再发 client-ready
+#endif
+  bool client_ready_pending_ = false;    // 还需要（重）发 client-ready
+  bool client_ready_confirmed_ = false;  // 已收到媒体，停止重试
+  int client_ready_attempts_ = 0;
+  int64_t last_client_ready_us_ = 0;
+  int64_t client_ready_deadline_us_ = 0;
 
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> session_restart_pending_{false};
   std::atomic<bool> udp_media_active_{false};
+  std::atomic<bool> periodic_timers_running_{false};  // WS 断开时置 false，停掉 1s stats / 2s ping
   std::atomic<bool> force_redraw_{true};
   std::atomic<int64_t> last_ping_ms_{0};
   std::atomic<int64_t> rtt_us_{0};

@@ -101,9 +101,17 @@ player 令牌随 `stream` 返回；`ticket` 接口重新签发。
 
 ## 8. 配置（etc/control.yaml）
 
+画质档位：`720p60`、`1080p60`、`2k60`、`2k144`、`4k60`、`4k144`（4K144 目标 80Mbps）。
+
 ```yaml
 Name: cloudgame-control
 ListenOn: 0.0.0.0:8090
+NodeAgent:
+  Enabled: false          # 开启后建会话会向节点的 agentUrl 申请预热 VM
+  ImageID: win11-base
+  TimeoutMs: 5000
+  PollIntervalMs: 2000
+  ReadyTimeoutSeconds: 90
 DB:
   Path: data/control.db
 Auth:

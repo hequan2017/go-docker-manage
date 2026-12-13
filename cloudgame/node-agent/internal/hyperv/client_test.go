@@ -108,6 +108,23 @@ func TestCreateScriptGPU(t *testing.T) {
 			t.Fatalf("创建脚本缺少 %q\n%s", want, s)
 		}
 	}
+
+	// 关闭 AllUserTemp 时仍必须带 -Confirm，但不能带 -AllUserTemp。
+	f2 := &fakeRunner{outputs: []string{"soft-reset-ok"}}
+	c2 := newTestClient(f2)
+	if err := c2.SoftReset(context.Background(), SoftResetRequest{
+		VMName: "cg-1", ScriptPath: `C:\cg\reset-session.ps1`, SessionID: "s-1",
+		GuestUser: "cgadmin", GuestPassword: "secret", AllUserTemp: false,
+	}); err != nil {
+		t.Fatalf("SoftReset(no AllUserTemp) 失败: %v", err)
+	}
+	_, scripts2 := f2.snapshot()
+	if !strings.Contains(scripts2[0], "$allUserTemp = $false") || strings.Contains(scripts2[0], "$allUserTemp = $true") {
+		t.Fatalf("AllUserTemp=false 时脚本变量错误\n%s", scripts2[0])
+	}
+	if !strings.Contains(scripts2[0], "'-SessionId', $sid, '-Confirm'") {
+		t.Fatalf("软重置必须带 -Confirm\n%s", scripts2[0])
+	}
 }
 
 func TestCreateScriptWithoutGPUAndQuoting(t *testing.T) {
